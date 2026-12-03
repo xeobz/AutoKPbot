@@ -20,7 +20,7 @@ import time
 
 import httpx
 
-from storage import get_exclude_words, get_openrouter_key
+from storage import get_exclude_words, get_openrouter_key, get_setting
 
 log = logging.getLogger("autokp.ai")
 
@@ -30,6 +30,11 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # объявлениях. Сменить можно секретом AI_MODEL, не трогая код.
 FALLBACK_MODEL = "openrouter/auto"
 MODEL = os.getenv("AI_MODEL") or FALLBACK_MODEL
+
+
+def selected_model() -> str:
+    configured = get_setting("ai_model")
+    return MODEL if configured == "default" else configured
 
 # Маркер списка в начале строки: «- », «* », «1. ». Цифры в начале названия
 # («19" диски», «2-зонный климат») трогать нельзя, поэтому не strip по символам.
@@ -584,7 +589,7 @@ def _same_thing(a: str, b: str) -> bool:
     return not _CYRILLIC_RE.search(a) or not _CYRILLIC_RE.search(b)
 
 
-async def _merge_synonyms(options: list[str], api_key: str) -> list[str]:
+async def _merge_synonyms(options: list[str], api_key: str, model: str) -> list[str]:
     """
     Убирает пары про одно и то же, пришедшие из чек-листа и из описания.
 
@@ -597,7 +602,7 @@ async def _merge_synonyms(options: list[str], api_key: str) -> list[str]:
     if len(options) < 12:
         return options
 
-    answer = await _ask(_MERGE_PROMPT, "\n".join(options), api_key, reasoning=512)
+    answer = await _ask(_MERGE_PROMPT, "\n".join(options), api_key, model, reasoning=512)
     if not answer:
         return options
 
@@ -637,12 +642,11 @@ async def _merge_synonyms(options: list[str], api_key: str) -> list[str]:
     return [o for o in options if _norm(o) not in dropped]
 
 
-async def _ask(system: str, user: str, api_key: str, reasoning: int = 1024) -> str:
+async def _ask(system: str, user: str, api_key: str, model: str, reasoning: int = 1024) -> str:
     """
     Запрос к модели. Разовая ошибка сети или 429 не должна тихо превращать
     КП в сырой чек-лист — пробуем дважды и пишем причину в журнал.
     """
-    model = MODEL
     for attempt in (1, 2):
         try:
             # Живой ответ приходит за 10-25 секунд; минуты — это уже зависший
@@ -662,12 +666,12 @@ async def _ask(system: str, user: str, api_key: str, reasoning: int = 1024) -> s
                             {"role": "system", "content": system},
                             {"role": "user", "content": user},
                         ],
-                        "temperature": 0.1,
                         # Без рассуждения модель скользит по длинному описанию
                         # и теряет строки: на живом Mercedes 4 попадания из 7
                         # против 7 из 7. Тысячи токенов хватает, больше не даёт
                         # ничего. Модели без этого режима параметр игнорируют.
-                        "reasoning": {"max_tokens": reasoning},
+                        **({"reasoning": {"effort": "low"}} if model.startswith("openai/gpt-5")
+                           else {"temperature": 0.1, "reasoning": {"max_tokens": reasoning}}),
                     },
                 )
                 resp.raise_for_status()
@@ -715,15 +719,17 @@ def _description_options(description: str) -> list[str]:
     ])
 
 
-async def build_options(d: dict) -> list[str]:
+async def build_options(d: dict, model: str | None = None) -> list[str]:
     """
     Комплектация для КП. Если ИИ недоступен или ответил невнятно, отдаём
     список оборудования как есть: у mobile.de/ru и autoscout24.ru он и так
     по-русски, а выдумок в нём быть не может по определению.
     """
     # Уже посчитано в предпросмотре — второй раз модель не гоняем
+    model = model or selected_model()
     cached = d.get("kp_options")
-    if isinstance(cached, list) and cached:
+    if d.get("kp_options_model") == model and isinstance(cached, list) and cached:
+        d["kp_options_source"] = "ai"
         return _drop_superseded([str(x) for x in cached])
 
     features, description = _sources(d)
@@ -751,7 +757,7 @@ async def build_options(d: dict) -> list[str]:
     options: list[str] = []
     stops = get_exclude_words()
     for attempt in (1, 2):
-        answer = await _ask(_system_prompt(), user_prompt, api_key)
+        answer = await _ask(_system_prompt(), user_prompt, api_key, model)
         if not answer:
             break
         parsed, _ = _parse_answer(answer, source)
@@ -774,7 +780,7 @@ async def build_options(d: dict) -> list[str]:
     # тянулся, второго менеджер ждать не должен: КП уйдёт с парой повторов,
     # но сейчас, а не через четыре минуты.
     if time.monotonic() - started < 40:
-        options = await _merge_synonyms(options, api_key)
+        options = await _merge_synonyms(options, api_key, model)
     else:
         log.warning("Разбор занял %.0fс — склейку повторов пропускаю",
                     time.monotonic() - started)
@@ -869,14 +875,15 @@ def short_title(title: str) -> str:
     return " ".join(words).strip(" .,;-/+&")
 
 
-async def build_title(d: dict) -> str:
+async def build_title(d: dict, model: str | None = None) -> str:
     """
     Короткое название для КП и презентации. Заголовок объявления бывает
     длиной в строку опций — в макете он ломает вёрстку, а клиенту ничего
     не говорит. Модель отвечает быстро и словами из самого заголовка.
     """
+    model = model or selected_model()
     cached = d.get("kp_title")
-    if isinstance(cached, str) and cached.strip():
+    if d.get("kp_title_model") == model and isinstance(cached, str) and cached.strip():
         return cached.strip()
 
     full = (d.get("title") or "").strip()
@@ -890,7 +897,7 @@ async def build_title(d: dict) -> str:
     if not api_key:
         return fallback
 
-    answer = (await _ask(_TITLE_PROMPT, full, api_key, reasoning=256) or "").strip()
+    answer = (await _ask(_TITLE_PROMPT, full, api_key, model, reasoning=256) or "").strip()
     answer = answer.splitlines()[0].strip(" \"«»") if answer else ""
     # Слова только из заголовка: иначе модель дописала бы то, чего в объявлении нет.
     # Сравниваем по буквам и цифрам: в заголовках слова слиплись через «+», «*», «°»

@@ -32,7 +32,7 @@ from telegram import Bot
 
 load_dotenv(Path(__file__).parent.parent / ".env")
 
-from ai import build_options, build_title
+from ai import build_options, build_title, selected_model
 from calc import (
     DIRECTION_FIELDS,
     DIRECTION_LABELS,
@@ -373,18 +373,21 @@ async def preview(req: PreviewReq, user: dict = Depends(current_user)):
     rec = _load_draft(req.draft_id, user)
     d   = _apply_request(rec["data"], req)
 
-    options = await build_options(d)
+    model = selected_model()
+    options = await build_options(d, model)
     # Разбор описания моделью — самое долгое место. Кладём результат в черновик:
     # отправка не считает то же самое второй раз, а клиент получает ровно тот
     # текст, который менеджер видел в предпросмотре.
     # Запасной список (ИИ не ответил) не запоминаем: иначе одна осечка залипнет
     # в черновике, и повторная отправка выдаст тот же голый чек-лист.
     # Короткое название тоже считаем один раз — и показываем то же, что уйдёт клиенту
-    d["kp_title"] = await build_title(d)
+    d["kp_title"] = await build_title(d, model)
     if options and d.get("kp_options_source") == "ai":
         rec["data"]["kp_options"] = options
+        rec["data"]["kp_options_model"] = model
     if d.get("kp_title"):
         rec["data"]["kp_title"] = d["kp_title"]
+        rec["data"]["kp_title_model"] = model
     if (options and d.get("kp_options_source") == "ai") or d.get("kp_title"):
         save_draft(req.draft_id, rec["user_id"], rec["chat_id"], rec["data"])
 

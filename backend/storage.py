@@ -18,6 +18,7 @@ SCHEMA_VERSION = "2"
 
 _DEFAULTS = {
     "apify_actor":      "3x1t",
+    "ai_model":         "default",
     # ── Курсы — единые для всех направлений ──────────────────────────────────
     "rate_eur_usdt":    "1.1621",  # EUR → USDT (Минск: N, Культ40/МСК: M)
     "rate_usdt_rub":    "79.7",    # USDT → ₽   (Минск: P, Культ40/МСК: O)
@@ -87,6 +88,7 @@ EDITABLE_SETTINGS = {
     "extra_fix":        ("Прочие расходы",             "€",  "tariffs"),
     "buyback_min_eur":  ("Минимальный выкуп",          "€",  "tariffs"),
     "kp_exclude":       ("Стоп-слова комплектации",     "",   "kp", "text"),
+    "ai_model":         ("Модель OpenRouter для КП",   "",   "ai", "choice"),
     "kp_country":       ("Страна (в форме «из …»)",      "",   "kp", "text"),
     "kp_delivery":      ("Срок доставки (Минск/Культ40)", "",  "kp", "text"),
     "kp_delivery_msk":  ("Срок доставки (ЕС-МСК)",       "",   "kp", "text"),
@@ -99,6 +101,12 @@ EDITABLE_SETTINGS = {
 
 # Варианты для настроек-списков: ключ → (значение, подпись)
 SETTING_CHOICES = {
+    "ai_model": [
+        ("default", "По умолчанию"),
+        ("deepseek/deepseek-v4-flash-0731", "DeepSeek V4 Flash 0731"),
+        ("qwen/qwen3.5-flash-02-23", "Qwen3.5 Flash"),
+        ("openai/gpt-5.6-luna", "GPT-5.6 Luna"),
+    ],
     "apify_actor": [
         ("3x1t", "3x1t — быстрый (10–40 с, ~$0.002)"),
         ("blackfalcon", "blackfalcondata — медленнее (до 3 мин, $0.005)"),
@@ -109,6 +117,7 @@ SECTION_TITLES = {
     "rates":   "Курс дня",
     "tariffs": "Тарифы",
     "kp":      "Комплектация",
+    "ai":      "ИИ для КП",
     "photo":   "Фото",
     "parsing": "Загрузка объявлений",
 }

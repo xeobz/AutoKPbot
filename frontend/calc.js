@@ -90,6 +90,11 @@ function freshState() {
 export function renderCalc(root) {
   if (!st) st = freshState();
   mountRoot = root;
+  if (!st.done && (st.preview || st.previewLoading || st.previewError)) {
+    // При возврате с настроек модель могла измениться.
+    st.preview = null;
+    void loadPreview();
+  }
   render();
 }
 

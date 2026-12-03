@@ -9,7 +9,7 @@ import re
 import httpx
 from telegram import InputMediaPhoto
 
-from ai import build_options, build_title
+from ai import build_options, build_title, selected_model
 from calc import total_rub, util_is_reduced
 from kp import brand_candidates, build_kp_parts
 from storage import (get_brand_emoji, get_float, get_optional, get_setting,
@@ -84,14 +84,17 @@ def snapshot_url(token: str) -> str:
 
 async def build_captions(
     d: dict, car_num: int | str, contact: str = CONTACT, lot_url: str | None = None,
+    *, options: list[str] | None = None, model: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """
     Текст КП частями: одна — если всё влезло в подпись к фото, иначе две.
     Возвращает (с премиум-эмодзи, без них) — второй набор нужен как запасной,
     если Telegram откажется принять custom emoji.
     """
-    options = await build_options(d)
-    d["kp_title"] = await build_title(d)
+    model = model or selected_model()
+    if options is None:
+        options = await build_options(d, model)
+    d["kp_title"] = await build_title(d, model)
     total   = total_rub(d)
 
     # Сначала пробуем составную марку («Alfa Romeo»), потом одно слово
@@ -164,11 +167,14 @@ async def send_kp(
     Возвращает данные для последующей замены фото или None, если фото не было.
     """
     # Комплектацию считаем один раз: она нужна и подписи, и снимку
-    options = await build_options(d)
+    model = selected_model()
+    options = await build_options(d, model)
     if options:
         d["kp_options"] = options
     token = new_snapshot_token()
-    parts, parts_plain = await build_captions(d, car_num, contact, lot_url=snapshot_url(token))
+    parts, parts_plain = await build_captions(
+        d, car_num, contact, lot_url=snapshot_url(token), options=options, model=model,
+    )
     caption, caption_plain = parts[0], parts_plain[0]
     rest, rest_plain = parts[1:], parts_plain[1:]
 
