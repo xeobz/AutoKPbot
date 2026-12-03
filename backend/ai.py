@@ -28,7 +28,8 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # Модель должна читать описание продавца на немецком и переводить его точно.
 # gpt-4o-mini и gpt-4.1-mini описание попросту игнорируют — проверено на живых
 # объявлениях. Сменить можно секретом AI_MODEL, не трогая код.
-MODEL = os.getenv("AI_MODEL") or "google/gemini-2.5-flash"
+FALLBACK_MODEL = "openrouter/auto"
+MODEL = os.getenv("AI_MODEL") or FALLBACK_MODEL
 
 # Маркер списка в начале строки: «- », «* », «1. ». Цифры в начале названия
 # («19" диски», «2-зонный климат») трогать нельзя, поэтому не strip по символам.
@@ -641,6 +642,7 @@ async def _ask(system: str, user: str, api_key: str, reasoning: int = 1024) -> s
     Запрос к модели. Разовая ошибка сети или 429 не должна тихо превращать
     КП в сырой чек-лист — пробуем дважды и пишем причину в журнал.
     """
+    model = MODEL
     for attempt in (1, 2):
         try:
             # Живой ответ приходит за 10-25 секунд; минуты — это уже зависший
@@ -655,7 +657,7 @@ async def _ask(system: str, user: str, api_key: str, reasoning: int = 1024) -> s
                         "X-Title": "AutoKP Generator",
                     },
                     json={
-                        "model": MODEL,
+                        "model": model,
                         "messages": [
                             {"role": "system", "content": system},
                             {"role": "user", "content": user},
@@ -676,11 +678,41 @@ async def _ask(system: str, user: str, api_key: str, reasoning: int = 1024) -> s
             if answer:
                 return answer
             log.warning("ИИ вернул пустой ответ (попытка %s из 2)", attempt)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404 and model != FALLBACK_MODEL and attempt == 1:
+                log.warning("Модель %s недоступна (404), переключаюсь на %s", model, FALLBACK_MODEL)
+                model = FALLBACK_MODEL
+                continue
+            log.warning("ИИ не ответил (попытка %s из 2): %s", attempt, exc)
         except Exception as exc:
             log.warning("ИИ не ответил (попытка %s из 2): %s", attempt, exc)
         if attempt == 1:
             await asyncio.sleep(2)
     return ""
+
+
+_DESCRIPTION_OPTIONS = {
+    "m sportpaket": "Пакет M Sport",
+    "m sportfahrwerk": "Подвеска M Sport",
+    "panoramadach glas": "Панорамная стеклянная крыша",
+    "anhängerkupplung kugelkopf schwenkbar": "Поворотный фаркоп",
+    "rückfahrkamera": "Камера заднего вида",
+    "abstandsregeltempomat": "Адаптивный круиз-контроль",
+    "lenkrad heizbar": "Подогрев руля",
+    "standheizung": "Автономный отопитель",
+    "sitzheizung vorn": "Подогрев передних сидений",
+    "spurhalteassistent": "Ассистент удержания в полосе",
+    "klimaautomatik 3 zonen mit autom umluft control": "Трёхзонный климат-контроль",
+}
+
+
+def _description_options(description: str) -> list[str]:
+    """Переводим известные опции только при совпадении всей строки."""
+    return _prepare([
+        _DESCRIPTION_OPTIONS[key]
+        for line in description.splitlines()
+        if (key := _norm(line)) in _DESCRIPTION_OPTIONS
+    ])
 
 
 async def build_options(d: dict) -> list[str]:
@@ -697,16 +729,17 @@ async def build_options(d: dict) -> list[str]:
     features, description = _sources(d)
     if not features and not description:
         return []
-    d["kp_options_source"] = "checklist"
+    fallback = features or _description_options(description)
+    d["kp_options_source"] = "checklist" if features else "description"
     # Ключ читаем на каждый расчёт: админ может сменить его в мини-аппе
     api_key = get_openrouter_key()
     if not description or not api_key:
         # Старые черновики и записи истории сохранялись до того, как парсер
         # научился брать описание. Пустая комплектация в КП хуже чек-листа,
         # поэтому отдаём его — а причина остаётся в журнале
-        log.warning("Комплектация из чек-листа: %s",
+        log.warning("Комплектация без ИИ: %s",
                     "нет ключа OpenRouter" if not api_key else "описания продавца нет")
-        return features
+        return fallback
 
     user_prompt = "Описание продавца:\n" + description
 
@@ -716,12 +749,15 @@ async def build_options(d: dict) -> list[str]:
     # Модель изредка отвечает одной строкой вместо полутора сотен. Одна такая
     # осечка не должна превращать КП в сырой чек-лист — просим ещё раз.
     options: list[str] = []
-    quotes: list[str] = []
+    stops = get_exclude_words()
     for attempt in (1, 2):
         answer = await _ask(_system_prompt(), user_prompt, api_key)
         if not answer:
             break
-        options, quotes = _parse_answer(answer, source)
+        parsed, _ = _parse_answer(answer, source)
+        parsed = [o for o in parsed if not _is_excluded(o, stops) and not _looks_foreign(o)]
+        if len(parsed) > len(options):
+            options = parsed
         if len(options) >= 5:
             break
         log.warning(
@@ -729,15 +765,11 @@ async def build_options(d: dict) -> list[str]:
             attempt, len(options), len(answer.splitlines()), answer.replace("\n", " ⏎ "),
         )
 
-    if len(options) < 5:
-        log.error("Комплектация собрана без ИИ: в КП уйдёт список оборудования как есть")
-        return features
+    if len(options) < 5 and (fallback or not options):
+        log.warning("Комплектация без ИИ: запасной список содержит %s опций", len(fallback))
+        return fallback
 
     d["kp_options_source"] = "ai"
-    # Стоп-слова ловим и в ответе: описание продавца приносит их не меньше
-    stops = get_exclude_words()
-    options = [o for o in options
-               if not _is_excluded(o, stops) and not _looks_foreign(o)]
     # Склейка повторов — необязательная косметика. Если первый заход и так
     # тянулся, второго менеджер ждать не должен: КП уйдёт с парой повторов,
     # но сейчас, а не через четыре минуты.
