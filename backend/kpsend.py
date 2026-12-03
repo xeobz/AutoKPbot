@@ -2,6 +2,7 @@
 Сборка и отправка КП в Telegram — общее для бота и веб-API.
 """
 import io
+import asyncio
 import logging
 import os
 import re
@@ -84,17 +85,15 @@ def snapshot_url(token: str) -> str:
 
 async def build_captions(
     d: dict, car_num: int | str, contact: str = CONTACT, lot_url: str | None = None,
-    *, options: list[str] | None = None, model: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """
     Текст КП частями: одна — если всё влезло в подпись к фото, иначе две.
     Возвращает (с премиум-эмодзи, без них) — второй набор нужен как запасной,
     если Telegram откажется принять custom emoji.
     """
-    model = model or selected_model()
-    if options is None:
-        options = await build_options(d, model)
-    d["kp_title"] = await build_title(d, model)
+    model = selected_model()
+    options, d["kp_title"] = await asyncio.gather(build_options(d, model), build_title(d, model))
+    d["kp_options"] = options
     total   = total_rub(d)
 
     # Сначала пробуем составную марку («Alfa Romeo»), потом одно слово
@@ -166,15 +165,8 @@ async def send_kp(
     и контактами уходит следующим сообщением.
     Возвращает данные для последующей замены фото или None, если фото не было.
     """
-    # Комплектацию считаем один раз: она нужна и подписи, и снимку
-    model = selected_model()
-    options = await build_options(d, model)
-    if options:
-        d["kp_options"] = options
     token = new_snapshot_token()
-    parts, parts_plain = await build_captions(
-        d, car_num, contact, lot_url=snapshot_url(token), options=options, model=model,
-    )
+    parts, parts_plain = await build_captions(d, car_num, contact, lot_url=snapshot_url(token))
     caption, caption_plain = parts[0], parts_plain[0]
     rest, rest_plain = parts[1:], parts_plain[1:]
 
@@ -187,7 +179,7 @@ async def send_kp(
         total = total_rub(d)
         save_snapshot(
             token, car_num, d.get("direction", ""), round((total or 0) / 1000) * 1000,
-            data=d, options=list(options or []),
+            data=d, options=d["kp_options"],
             photos={"chosen": chosen, "all": [_telegram_photo(u) for u in all_photos]},
         )
     except Exception as exc:

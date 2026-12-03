@@ -30,6 +30,7 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 # объявлениях. Сменить можно секретом AI_MODEL, не трогая код.
 FALLBACK_MODEL = "openrouter/auto"
 MODEL = os.getenv("AI_MODEL") or FALLBACK_MODEL
+OPTIONS_TIMEOUT = 22
 
 
 def selected_model() -> str:
@@ -589,7 +590,7 @@ def _same_thing(a: str, b: str) -> bool:
     return not _CYRILLIC_RE.search(a) or not _CYRILLIC_RE.search(b)
 
 
-async def _merge_synonyms(options: list[str], api_key: str, model: str) -> list[str]:
+async def _merge_synonyms(options: list[str], api_key: str, model: str, timeout: float) -> list[str]:
     """
     Убирает пары про одно и то же, пришедшие из чек-листа и из описания.
 
@@ -602,7 +603,7 @@ async def _merge_synonyms(options: list[str], api_key: str, model: str) -> list[
     if len(options) < 12:
         return options
 
-    answer = await _ask(_MERGE_PROMPT, "\n".join(options), api_key, model, reasoning=512)
+    answer = await _ask(_MERGE_PROMPT, "\n".join(options), api_key, model, reasoning=512, timeout=timeout)
     if not answer:
         return options
 
@@ -642,16 +643,25 @@ async def _merge_synonyms(options: list[str], api_key: str, model: str) -> list[
     return [o for o in options if _norm(o) not in dropped]
 
 
-async def _ask(system: str, user: str, api_key: str, model: str, reasoning: int = 1024) -> str:
+async def _ask(system: str, user: str, api_key: str, model: str, *,
+               timeout: float, reasoning: int = 1024) -> str:
     """
     Запрос к модели. Разовая ошибка сети или 429 не должна тихо превращать
     КП в сырой чек-лист — пробуем дважды и пишем причину в журнал.
     """
+    deadline = time.monotonic() + timeout
     for attempt in (1, 2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
-            # Живой ответ приходит за 10-25 секунд; минуты — это уже зависший
-            # провайдер, и ждать его дольше, чем менеджер готов ждать КП, незачем
-            async with httpx.AsyncClient(timeout=60) as client:
+            if model.startswith("openai/gpt-5"):
+                params = {"reasoning": {"effort": "low"}}
+            elif model.startswith(("deepseek/", "qwen/")):
+                params = {"temperature": 0.1, "reasoning": {"enabled": False}}
+            else:
+                params = {"temperature": 0.1, "reasoning": {"max_tokens": reasoning}}
+            async with asyncio.timeout(remaining), httpx.AsyncClient(timeout=remaining) as client:
                 resp = await client.post(
                     OPENROUTER_URL,
                     headers={
@@ -666,12 +676,7 @@ async def _ask(system: str, user: str, api_key: str, model: str, reasoning: int 
                             {"role": "system", "content": system},
                             {"role": "user", "content": user},
                         ],
-                        # Без рассуждения модель скользит по длинному описанию
-                        # и теряет строки: на живом Mercedes 4 попадания из 7
-                        # против 7 из 7. Тысячи токенов хватает, больше не даёт
-                        # ничего. Модели без этого режима параметр игнорируют.
-                        **({"reasoning": {"effort": "low"}} if model.startswith("openai/gpt-5")
-                           else {"temperature": 0.1, "reasoning": {"max_tokens": reasoning}}),
+                        **params,
                     },
                 )
                 resp.raise_for_status()
@@ -681,17 +686,18 @@ async def _ask(system: str, user: str, api_key: str, model: str, reasoning: int 
                 answer = ((choices[0].get("message") or {}).get("content") or "").strip()
             if answer:
                 return answer
-            log.warning("ИИ вернул пустой ответ (попытка %s из 2)", attempt)
+            log.warning("Модель %s вернула пустой ответ (попытка %s из 2)", model, attempt)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 404 and model != FALLBACK_MODEL and attempt == 1:
                 log.warning("Модель %s недоступна (404), переключаюсь на %s", model, FALLBACK_MODEL)
                 model = FALLBACK_MODEL
                 continue
-            log.warning("ИИ не ответил (попытка %s из 2): %s", attempt, exc)
+            log.warning("Модель %s вернула HTTP %s", model, exc.response.status_code)
+        except (TimeoutError, httpx.TimeoutException):
+            log.warning("Модель %s не ответила за %.1f с", model, remaining)
+            break
         except Exception as exc:
-            log.warning("ИИ не ответил (попытка %s из 2): %s", attempt, exc)
-        if attempt == 1:
-            await asyncio.sleep(2)
+            log.warning("Ошибка модели %s (попытка %s из 2): %s", model, attempt, exc)
     return ""
 
 
@@ -749,7 +755,7 @@ async def build_options(d: dict, model: str | None = None) -> list[str]:
 
     user_prompt = "Описание продавца:\n" + description
 
-    started = time.monotonic()
+    deadline = time.monotonic() + OPTIONS_TIMEOUT
     source = _norm(user_prompt)
 
     # Модель изредка отвечает одной строкой вместо полутора сотен. Одна такая
@@ -757,7 +763,10 @@ async def build_options(d: dict, model: str | None = None) -> list[str]:
     options: list[str] = []
     stops = get_exclude_words()
     for attempt in (1, 2):
-        answer = await _ask(_system_prompt(), user_prompt, api_key, model)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        answer = await _ask(_system_prompt(), user_prompt, api_key, model, timeout=remaining)
         if not answer:
             break
         parsed, _ = _parse_answer(answer, source)
@@ -779,11 +788,9 @@ async def build_options(d: dict, model: str | None = None) -> list[str]:
     # Склейка повторов — необязательная косметика. Если первый заход и так
     # тянулся, второго менеджер ждать не должен: КП уйдёт с парой повторов,
     # но сейчас, а не через четыре минуты.
-    if time.monotonic() - started < 40:
-        options = await _merge_synonyms(options, api_key, model)
-    else:
-        log.warning("Разбор занял %.0fс — склейку повторов пропускаю",
-                    time.monotonic() - started)
+    remaining = deadline - time.monotonic()
+    if remaining > 1:
+        options = await _merge_synonyms(options, api_key, model, timeout=min(3, remaining))
     return sorted(_drop_superseded(options), key=_sort_key)
 
 
@@ -897,7 +904,7 @@ async def build_title(d: dict, model: str | None = None) -> str:
     if not api_key:
         return fallback
 
-    answer = (await _ask(_TITLE_PROMPT, full, api_key, model, reasoning=256) or "").strip()
+    answer = (await _ask(_TITLE_PROMPT, full, api_key, model, timeout=5, reasoning=256)).strip()
     answer = answer.splitlines()[0].strip(" \"«»") if answer else ""
     # Слова только из заголовка: иначе модель дописала бы то, чего в объявлении нет.
     # Сравниваем по буквам и цифрам: в заголовках слова слиплись через «+», «*», «°»

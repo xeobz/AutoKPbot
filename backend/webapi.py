@@ -374,14 +374,13 @@ async def preview(req: PreviewReq, user: dict = Depends(current_user)):
     d   = _apply_request(rec["data"], req)
 
     model = selected_model()
-    options = await build_options(d, model)
+    options, d["kp_title"] = await asyncio.gather(build_options(d, model), build_title(d, model))
     # Разбор описания моделью — самое долгое место. Кладём результат в черновик:
     # отправка не считает то же самое второй раз, а клиент получает ровно тот
     # текст, который менеджер видел в предпросмотре.
     # Запасной список (ИИ не ответил) не запоминаем: иначе одна осечка залипнет
     # в черновике, и повторная отправка выдаст тот же голый чек-лист.
     # Короткое название тоже считаем один раз — и показываем то же, что уйдёт клиенту
-    d["kp_title"] = await build_title(d, model)
     if options and d.get("kp_options_source") == "ai":
         rec["data"]["kp_options"] = options
         rec["data"]["kp_options_model"] = model

@@ -7,6 +7,7 @@ Flow:
 """
 import asyncio
 import json
+import logging
 import os
 import re
 import sys
@@ -30,6 +31,7 @@ from telegram import (
     Update,
     WebAppInfo,
 )
+from telegram.error import TelegramError
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -351,6 +353,21 @@ async def _send_kp(chat_id: int, car_num: int, d: dict, bot) -> dict | None:
     return await send_kp(bot, chat_id, car_num, d)
 
 
+async def _send_kp_with_status(query, chat_id: int, car_num, data: dict, bot):
+    await query.edit_message_text("⏳ Генерирую КП…")
+    try:
+        result = await _send_kp(chat_id, car_num, data, bot)
+    except Exception:
+        logging.getLogger(__name__).exception("Ошибка отправки КП #%s", car_num)
+        await query.edit_message_text("❌ Не удалось отправить КП. Повторите отправку из истории.")
+        return False, None
+    try:
+        await query.edit_message_text("✅ КП отправлено.")
+    except TelegramError:
+        logging.getLogger(__name__).warning("Не обновился статус отправленного КП #%s", car_num)
+    return True, result
+
+
 def _open_app_kb(draft_id: str = "") -> InlineKeyboardMarkup | None:
     """
     Кнопка «открыть приложение». Замена фото живёт только там: в чате
@@ -434,9 +451,9 @@ async def photo_choice_auto(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> i
         return WAIT_URL
 
     d = rec["data"]
-    await query.edit_message_text("⏳ Генерирую КП…")
-    kp = await _send_kp(rec["chat_id"], d.get("car_num", "000"), d, ctx.bot)
-    close_draft(draft_id)
+    sent, kp = await _send_kp_with_status(query, rec["chat_id"], d.get("car_num", "000"), d, ctx.bot)
+    if sent:
+        close_draft(draft_id)
 
     if kp:
         await _offer_app(ctx.bot, rec["chat_id"])
@@ -1229,9 +1246,8 @@ async def history_edit_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> i
             return HISTORY_LIST
         data    = json.loads(record["data_json"])
         car_num = record.get("car_num", 0)
-        await query.edit_message_text("⏳ Генерирую КП…")
         kp_chat = query.message.chat_id
-        kp_result = await _send_kp(kp_chat, car_num, data, ctx.bot)
+        _, kp_result = await _send_kp_with_status(query, kp_chat, car_num, data, ctx.bot)
         if kp_result:
             await _offer_app(ctx.bot, kp_chat)
         return HISTORY_LIST
