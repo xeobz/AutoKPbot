@@ -70,7 +70,7 @@ from quote_pdf import MAX_PDF_BYTES, parse_quote_pdf
 from vin_images import add_pdf_vin_images
 from storage import (
     EDITABLE_SETTINGS as _EDITABLE,
-    close_draft,
+    claim_draft, close_draft, release_draft,
     complete_pending,
     get_admin_ids,
     get_draft,
@@ -234,7 +234,6 @@ _link_filter = filters.TEXT & ~filters.COMMAND & filters.Regex(
 )
 _pdf_filter = filters.Document.PDF | filters.Document.FileExtension("pdf")
 _pdf_photo_lock = asyncio.Lock()
-_pdf_sending: set[str] = set()
 _LOCAL_QUOTE_SOURCES = {"pdf", "manual"}
 
 
@@ -452,6 +451,11 @@ def _pdf_photo_keyboard(draft_id: str, data: dict) -> InlineKeyboardMarkup:
         for i, ref in enumerate(data["photos"])
     ]
     rows = [numbered[i:i + 6] for i in range(0, len(numbered), 6)]
+    if WEB_APP_URL and data["photos"]:
+        rows.insert(0, [InlineKeyboardButton(
+            "🖼 Посмотреть и выбрать фото",
+            web_app=WebAppInfo(url=f"{WEB_APP_URL}/?draft={draft_id}"),
+        )])
     if selected:
         rows.append([InlineKeyboardButton(f"Отправить КП с фото ({len(selected)})",
                                           callback_data=f"pdfkp:{draft_id}:send")])
@@ -467,7 +471,7 @@ async def _offer_pdf_photos(chat_id: int, user_id: int, draft_id: str, data: dic
     data["photos"] = [ref for ref in data.get("photos", []) if (p := photo_path(ref)) and p.is_file()]
     renders = set(data.get("vin_render_photos", []))
     previews = [
-        InputMediaPhoto(InputFile(photo_path(ref).read_bytes(), filename="car.jpg"),
+        InputMediaPhoto(InputFile(photo_path(ref).read_bytes(), filename="car.jpg", attach=True),
                         caption=f"Рендер по VIN {i + 1}" if ref in renders else f"Фото {i + 1}")
         for i, ref in enumerate(data["photos"])
     ]
@@ -475,14 +479,16 @@ async def _offer_pdf_photos(chat_id: int, user_id: int, draft_id: str, data: dic
         group = previews[offset:offset + 10]
         try:
             if len(group) == 1:
-                await ctx.bot.send_photo(chat_id, group[0].media, caption=group[0].caption)
+                await ctx.bot.send_photo(chat_id, group[0].media.input_file_content, caption=group[0].caption)
             else:
                 await ctx.bot.send_media_group(chat_id, group)
-        except TelegramError:
-            logging.getLogger(__name__).warning("Не удалось показать фото PDF, черновик %s", draft_id)
+        except TelegramError as exc:
+            logging.getLogger(__name__).warning("Не удалось показать фото PDF, черновик %s: %s", draft_id, exc)
     save_draft(draft_id, user_id, chat_id, data)
     panel = await ctx.bot.send_message(
-        chat_id, "Отметьте номера нужных кадров или отправьте свои фото в этот чат. "
+        chat_id, ("Посмотрите и выберите кадры в миниаппе или отметьте их по номерам в чате. "
+                  if WEB_APP_URL and previews else "Отметьте номера нужных кадров. ")
+        + "Свои фото можно отправить в этот чат. "
         "Свои фото сразу попадут в подборку, их тоже можно снять с выбора.",
         reply_markup=_pdf_photo_keyboard(draft_id, data),
     )
@@ -505,7 +511,7 @@ async def pdf_photo_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> in
     _, draft_id, action = query.data.split(":")
     async with _pdf_photo_lock:
         rec = _owned_pdf_draft(draft_id, update)
-        if not rec or draft_id in _pdf_sending:
+        if not rec:
             await query.answer("Черновик закрыт или уже отправляется.")
             return PHOTO_CHOICE
         data = rec["data"]
@@ -536,9 +542,11 @@ async def pdf_photo_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> in
         if action == "send" and not selected:
             await query.answer("Сначала выберите фото.")
             return PHOTO_CHOICE
-        await query.answer()
-        _pdf_sending.add(draft_id)
+        if not claim_draft(draft_id):
+            await query.answer("Черновик закрыт или уже отправляется.")
+            return PHOTO_CHOICE
     try:
+        await query.answer()
         if action == "skip":
             await query.edit_message_text("✅ Сохранено в таблице. КП можно сформировать из истории.")
             sent = True
@@ -555,7 +563,7 @@ async def pdf_photo_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> in
         await query.edit_message_reply_markup(reply_markup=_pdf_photo_keyboard(draft_id, data))
         return PHOTO_CHOICE
     finally:
-        _pdf_sending.discard(draft_id)
+        release_draft(draft_id)
 
 
 async def _photo_bytes(message) -> bytes:
@@ -578,7 +586,7 @@ async def receive_pdf_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> i
         raw = await _photo_bytes(update.message)
         async with _pdf_photo_lock:
             rec = _owned_pdf_draft(draft_id, update)
-            if not rec or draft_id in _pdf_sending:
+            if not rec:
                 return PHOTO_CHOICE
             data = rec["data"]
             if len(data["photos"]) >= MAX_PHOTOS:

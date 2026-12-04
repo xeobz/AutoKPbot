@@ -224,7 +224,7 @@ async def send_kp(
         return downloaded
 
     async def _send(text: str) -> list[int]:
-        media = [InputFile(local[ref].read_bytes(), filename="car.jpg") if ref in local else ref
+        media = [InputFile(local[ref].read_bytes(), filename="car.jpg", attach=len(chosen) > 1) if ref in local else ref
                  for ref in chosen]
         if len(chosen) == 1:
             msg = await bot.send_photo(

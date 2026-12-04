@@ -66,7 +66,9 @@ from storage import (
     set_openrouter_key,
     SECTION_TITLES,
     cleanup_drafts,
+    claim_draft,
     close_draft,
+    release_draft,
     get_admin_ids,
     get_draft,
     get_float,
@@ -716,11 +718,12 @@ async def history_send_kp(item_id: int, req: PhotosReq, user: dict = Depends(cur
 async def draft_get(draft_id: str, user: dict = Depends(current_user)):
     rec = _load_draft(draft_id, user)
     d   = rec["data"]
+    preselected = d.get("_pdf_selected", d.get("chosen_photos") or pick_photos(d.get("photos", [])))
     return {
         "stage":       "photos",
         "car":         _car_payload(d),
         "photos":      [_web_photo(ref) for ref in d.get("photos", [])],
-        "preselected": [_web_photo(ref) for ref in (d.get("chosen_photos") or pick_photos(d.get("photos", [])))],
+        "preselected": [_web_photo(ref) for ref in preselected],
         "car_num":     d.get("car_num"),
         "total_rub":   total_rub(d) if d.get("direction") else None,
     }
@@ -732,12 +735,19 @@ async def draft_photos(draft_id: str, req: PhotosReq, user: dict = Depends(curre
     d   = rec["data"]
     if not req.photos:
         raise HTTPException(400, "Выберите хотя бы одно фото")
-
-    sent = await _send(rec["chat_id"], d.get("car_num", "000"), d, req.photos)
-    if not sent:
-        raise HTTPException(502, "Не удалось отправить КП в телеграм")
-    close_draft(draft_id)
-    return {"sent": True}
+    available = {_web_photo(ref) for ref in d.get("photos", [])}
+    if len(req.photos) > 10 or len(set(req.photos)) != len(req.photos) or not set(req.photos) <= available:
+        raise HTTPException(400, "Выберите до 10 разных фото из этого черновика")
+    if not claim_draft(draft_id):
+        raise HTTPException(409, "КП уже отправляется или черновик закрыт")
+    try:
+        sent = await _send(rec["chat_id"], d.get("car_num", "000"), d, req.photos)
+        if not sent:
+            raise HTTPException(502, "Не удалось отправить КП в телеграм")
+        close_draft(draft_id)
+        return {"sent": True}
+    finally:
+        release_draft(draft_id)
 
 
 # ── Настройки ────────────────────────────────────────────────────────────────

@@ -33,7 +33,7 @@ async function load() {
     st.data = d || {};
     const all = st.data.photos || [];
     // отмечаем уже выбранные, порядок берём из preselected
-    st.selected = (st.data.preselected || []).filter((u) => all.includes(u));
+    st.selected = (st.data.preselected || []).filter((u) => all.includes(u)).slice(0, 10);
   } catch (e) {
     st.error = e.message;
   } finally {
@@ -64,6 +64,9 @@ function build() {
     ),
     h('section', { class: 'card card-pad' },
       h('h2', { class: 'card-title', text: 'Фото для КП' }),
+      car.vin_render_photos?.some((url) => all.includes(url))
+        ? h('p', { class: 'hint small', text: 'В галерее есть заводские рендеры по VIN.' })
+        : null,
       all.length
         ? frag(
           galleryBar({
@@ -74,7 +77,11 @@ function build() {
           photoGrid({
             photos: all,
             selected: st.selected,
-            onChange: (next) => { st.selected = next; render(); },
+            onChange: (next) => {
+              if (next.length > 10) { toast('В одном КП может быть до 10 фото', 'error'); return; }
+              st.selected = next;
+              render();
+            },
           }),
           h('div', { class: 'hint small mt8', text: 'Порядок важен: первое фото несёт текст КП.' }),
         )

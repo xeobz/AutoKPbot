@@ -450,6 +450,18 @@ def close_draft(draft_id: str) -> None:
         con.execute("UPDATE drafts SET status='done' WHERE id=?", (draft_id,))
 
 
+def claim_draft(draft_id: str) -> bool:
+    with _conn() as con:
+        return con.execute(
+            "UPDATE drafts SET status='sending' WHERE id=? AND status='open'", (draft_id,),
+        ).rowcount == 1
+
+
+def release_draft(draft_id: str) -> None:
+    with _conn() as con:
+        con.execute("UPDATE drafts SET status='open' WHERE id=? AND status='sending'", (draft_id,))
+
+
 def cleanup_drafts(keep_last: int = 500) -> None:
     """Удаляет завершённые черновики, кроме последних keep_last. Зовётся при старте."""
     with _conn() as con:
