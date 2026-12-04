@@ -15,7 +15,7 @@ API_URL = "https://api.mercedes-benz.com/vehicle_images/v2"
 VIN_PATTERN = re.compile(r"\b[A-HJ-NPR-Z0-9]{17}\b")
 MERCEDES_PREFIXES = ("W1K", "W1N", "W1V", "WDB", "WDC", "WDD", "WDF", "WMX",
                      "4JG", "55S", "8AB", "9BM")
-PERSPECTIVES = ("EXT330", "EXT150", "EXT000", "INT1")
+PERSPECTIVES = ("EXT330", "INT1", "EXT150", "EXT000")
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 log = logging.getLogger(__name__)
 
@@ -59,8 +59,8 @@ async def add_pdf_vin_images(data: dict) -> None:
 
     photos = []
     try:
-        async with asyncio.timeout(15), httpx.AsyncClient(
-            headers={"x-api-key": key}, timeout=6,
+        async with asyncio.timeout(30), httpx.AsyncClient(
+            headers={"x-api-key": key}, timeout=10,
         ) as client:
             response = await client.get(f"{API_URL}/vehicles/{vin}", headers={"Accept": "application/json"})
             response.raise_for_status()
