@@ -26,19 +26,19 @@ def _amount(match: re.Match) -> Decimal:
     return Decimal(f"{digits}.{match[2] or '00'}")
 
 
-def _price(pages: list[str]) -> float:
+def _price(pages: list[str]) -> float | None:
     for page in pages:
         for label in re.finditer(_PRICE_LABEL, page, flags=re.I):
             tail = page[label.end():]
             immediate = re.match(r"\s*:?\s*" + _EURO_AMOUNT, tail, flags=re.I)
-            if immediate:
+            if immediate and _amount(immediate) > 0:
                 return float(_amount(immediate))
             # Mercedes places the cover price after the online-code instructions.
             if page == pages[0] and re.search(r"OnlineCode", tail, re.I):
                 amounts = list(re.finditer(_EURO_AMOUNT, tail, flags=re.I))
-                if len(amounts) == 1:
+                if len(amounts) == 1 and _amount(amounts[0]) > 0:
                     return float(_amount(amounts[0]))
-    raise ValueError("Не нашёл полную цену автомобиля в евро в PDF")
+    return None
 
 
 def _equipment(text: str) -> tuple[list[str], str, str]:
@@ -111,7 +111,8 @@ def parse_quote_pdf(data: bytes) -> dict:
         if not text.strip():
             raise ValueError("В PDF нет текстового слоя. Пришлите экспорт конфигурации автомобиля.")
         price = _price(pages)
-        model_match = re.search(r"(?mi)^Handelsbezeichnung:\s*([^\n]+)", text)
+        datacard_model = re.search(r"(?mi)^Торговое наименование[ \t]*:?\s*([^\n]+)", text)
+        model_match = re.search(r"(?mi)^Handelsbezeichnung:\s*([^\n]+)", text) or datacard_model
         model = model_match[1].strip() if model_match else next(
             (line.strip() for line in pages[0].splitlines() if line.strip()), ""
         )
@@ -121,6 +122,15 @@ def parse_quote_pdf(data: bytes) -> dict:
         if not model or not title[0].isalnum() or len(title) > 100:
             raise ValueError("Не нашёл название автомобиля в PDF")
         options, color, interior = _equipment(text)
+        if datacard_model and re.search(r"(?mi)^Код типа\s*$", text):
+            make, title = "Mercedes-Benz", f"Mercedes-Benz {model}"
+            equipment = re.findall(
+                r"(?m)^[A-Z0-9]{3,4}[ \t]*\n((?:(?![A-Z0-9]{3,4}[ \t]*$|sales[ \t]*$)[^\n]+\n)+)sales[ \t]*$",
+                text,
+            )
+            options = list(dict.fromkeys(" ".join(item.split()) for item in equipment))
+            color_match = re.search(r"(?mi)^Номер краски[ \t]*\n\d+ \(([^\n]+)\)", text)
+            color = color_match[1] if color_match else color
         fuel_match = re.search(r"(?mi)^(?:Kraftstoffart|Kraftstoff:)\s*(Diesel|Benzin|Elektro)", text)
         power = re.search(r"(?mi)^Leistung[ \t]*\n(?:\[\d+\]\s*)?\d[^\n]*?\((\d+)\s*PS", text)
         engine = re.search(r"(?mi)^Hubraum\s*([\d. \u00a0]+)\s*(?:ccm|cm³)", text)

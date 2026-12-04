@@ -1,6 +1,6 @@
 // Экран «Расчёт» — пошаговый визард одной прокручиваемой страницей.
 // Заполненные шаги сворачиваются в компактную строку, следующий раскрывается.
-import { api } from './api.js?v=9';
+import { api } from './api.js?v=10';
 import {
   h, frag, icon, switchToggle, fmtEur, fmtRub, fmtInt, toNum, toast,
   stateLoading, stateError, errBox, debounce, keepFocus,
@@ -71,6 +71,7 @@ let progressTimer = null;
 function freshState() {
   return {
     sourceMode: 'link', url: '', manualNotes: '', manualPrice: '', files: [],
+    pendingPdf: null, pdfPrice: '',
     uploadingPhotos: false, photoUploadError: '', textOnly: false,
     parsing: false, parseError: '', progressIdx: 0,
     draftId: null, car: null,
@@ -198,6 +199,7 @@ function stepLink() {
           h('div', { class: 'row' }, h('span', { class: 'spinner' }), ' ',
             h('span', { text: st.sourceMode === 'link'
               ? PROGRESS_TEXTS[Math.min(st.progressIdx, PROGRESS_TEXTS.length - 1)]
+              : st.pendingPdf ? 'Сохраняем цену…'
               : st.sourceMode === 'pdf' ? 'Читаем конфигурацию из PDF…' : 'Обрабатываем описание и фото…' })),
           h('div', { class: 'progress' }, h('div', { class: 'progress-bar' })),
         );
@@ -228,7 +230,20 @@ function stepLink() {
           h('div', { class: 'hint small mt8', text: 'Подходят mobile.de, AutoScout24, BMW Stock Locator, Porsche Finder и Mercedes-Benz Store.' }),
         );
       } else if (st.sourceMode === 'pdf') {
-        fields = fileField('PDF с конфигурацией автомобиля · до 15 МБ',
+        fields = st.pendingPdf ? h('div', { class: 'field' },
+          h('p', { text: st.pendingPdf.car.title }),
+          h('label', {},
+            h('span', { class: 'field-label', text: 'В PDF нет цены. Введите полную цену автомобиля в евро.' }),
+            h('input', {
+              class: 'input', inputmode: 'decimal', maxlength: 80, value: st.pdfPrice,
+              'data-focus-key': 'pdf-price', placeholder: '55 000',
+              oninput: (e) => { st.pdfPrice = e.target.value; },
+              onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); doParse(); } },
+            }),
+          ),
+          h('button', { class: 'chip mt8', type: 'button', text: 'Выбрать другой PDF',
+            onclick: () => { st.pendingPdf = null; st.pdfPrice = ''; st.parseError = ''; render(); } }),
+        ) : fileField('PDF с конфигурацией автомобиля · до 15 МБ',
           '.pdf,application/pdf', false, selectFiles, st.files[0]?.name);
       } else {
         fields = frag(
@@ -262,10 +277,12 @@ function stepLink() {
 async function doParse() {
   if (st.parsing) return;
   const mode = st.sourceMode;
+  const pendingPdf = st.pendingPdf;
   const url = (st.url || '').trim();
   if (mode === 'link' && !url) { toast('Вставьте ссылку на объявление', 'error'); return; }
-  if (mode === 'pdf' && !st.files.length) { toast('Выберите PDF', 'error'); return; }
-  if (mode === 'pdf' && st.files[0].size > 15 * 1024 * 1024) { toast('Поддерживаются PDF до 15 МБ', 'error'); return; }
+  if (mode === 'pdf' && pendingPdf && !st.pdfPrice.trim()) { toast('Введите цену в евро', 'error'); return; }
+  if (mode === 'pdf' && !pendingPdf && !st.files.length) { toast('Выберите PDF', 'error'); return; }
+  if (mode === 'pdf' && st.files[0]?.size > 15 * 1024 * 1024) { toast('Поддерживаются PDF до 15 МБ', 'error'); return; }
   if (mode === 'manual' && (!st.manualNotes.trim() || !st.files.length)) {
     toast('Добавьте фотографии и описание автомобиля', 'error'); return;
   }
@@ -276,9 +293,15 @@ async function doParse() {
   startProgress();
 
   try {
-    const r = await (mode === 'link' ? api.parse(url)
+    const r = await (pendingPdf ? api.pdfPrice(pendingPdf.draft_id, st.pdfPrice.trim())
+      : mode === 'link' ? api.parse(url)
       : mode === 'pdf' ? api.parsePdf(st.files[0])
       : api.parseManual(st.manualNotes.trim(), st.manualPrice.trim(), st.files));
+    if (mode === 'pdf' && r.car.price_eur == null) {
+      st.pendingPdf = r;
+      st.files = [];
+      return;
+    }
     ++calcSeq; ++previewSeq;
     st = { ...freshState(), sourceMode: mode, withKp: st.withKp };
     st.draftId = r && r.draft_id;

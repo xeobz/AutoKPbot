@@ -108,6 +108,7 @@ export const api = {
   parse: (url) => post('/api/parse', { url }),
   parseManual: (description, price, photos) => upload('/api/parse/manual', { description, price }, photos),
   parsePdf: (file) => upload('/api/parse/pdf', { file }),
+  pdfPrice: (draftId, price) => upload(`/api/parse/pdf/${encodeURIComponent(draftId)}/price`, { price }),
   pdfPhotos: (draftId, photos) => upload(`/api/parse/pdf/${encodeURIComponent(draftId)}/photos`, {}, photos),
   calc: (payload) => post('/api/calc', payload),
   preview: (payload) => post('/api/preview', payload),

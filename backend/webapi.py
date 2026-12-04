@@ -269,6 +269,8 @@ def _car_payload(d: dict) -> dict:
 
 def _apply_request(base: dict, req: CalcReq) -> dict:
     """Черновик + выбор менеджера → данные для расчёта."""
+    if base.get("source") == "pdf" and base.get("price_eur") is None:
+        raise HTTPException(422, "Введите цену автомобиля в евро")
     if req.direction not in DIRECTIONS:
         raise HTTPException(400, f"Неизвестное направление: {req.direction}")
     if req.direction == "bishkek_rf":
@@ -419,6 +421,25 @@ async def pdf_photos(draft_id: str, photos: list[UploadFile] = File(...), user: 
         raise HTTPException(422, str(exc)) from exc
     data["photos"] = data["all_photos"] = photos_from_upload
     return _new_draft(data, user)
+
+
+@api.post("/parse/pdf/{draft_id}/price")
+async def pdf_price(
+    draft_id: str, price: str = Form(..., max_length=80), user: dict = Depends(current_user),
+):
+    rec = _load_draft(draft_id, user)
+    data = rec["data"]
+    if data.get("source") != "pdf" or rec["status"] != "open":
+        raise HTTPException(400, "Открытый черновик PDF не найден")
+    try:
+        amount = manual_price(price)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if data.get("price_eur") not in (None, amount):
+        raise HTTPException(409, "В черновике уже указана цена")
+    data["price_eur"] = amount
+    save_draft(draft_id, rec["user_id"], rec["chat_id"], data)
+    return {"draft_id": draft_id, "car": _car_payload(data)}
 
 
 @api.get("/me")

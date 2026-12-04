@@ -152,7 +152,8 @@ CONTACT  = "@Aleksandr_Montaro"
     MANUAL_INPUT,
     MANUAL_PRICE,
     BISHKEK_RF_FORM,
-) = range(34)
+    PDF_PRICE,
+) = range(35)
 
 # Порядок шагов расчёта — по нему кнопка «Назад» находит предыдущий экран.
 # У каждого направления свой набор вопросов, поэтому цепочки три.
@@ -802,8 +803,31 @@ async def receive_pdf(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         return WAIT_URL
     ctx.user_data.clear()
     ctx.user_data.update(data)
+    if data["price_eur"] is None:
+        await wait.edit_text(
+            f"<b>{escape(data['title'])}</b>\n\n"
+            "В PDF нет полной цены автомобиля. Введите её в евро, например 55 000.",
+            parse_mode="HTML",
+        )
+        return PDF_PRICE
     await wait.edit_text(
         f"<b>{escape(data['title'])}</b> · {fmt_eur(data['price_eur'])}\n"
+        f"Фото в PDF: {len(data['photos'])}\n\nВыберите направление:",
+        parse_mode="HTML", reply_markup=_direction_kb(),
+    )
+    return ASK_DIRECTION
+
+
+async def receive_pdf_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    try:
+        price = manual_price(update.message.text or "")
+    except ValueError as exc:
+        await update.message.reply_text(str(exc))
+        return PDF_PRICE
+    data = ctx.user_data
+    data["price_eur"] = price
+    await update.message.reply_text(
+        f"<b>{escape(data['title'])}</b> · {fmt_eur(price)}\n"
         f"Фото в PDF: {len(data['photos'])}\n\nВыберите направление:",
         parse_mode="HTML", reply_markup=_direction_kb(),
     )
@@ -2519,6 +2543,7 @@ def build_application(token: str):
                 MessageHandler(filters.PHOTO | filters.Document.IMAGE, receive_manual_photo),
                 MessageHandler(_text, receive_manual_price),
             ],
+            PDF_PRICE: [MessageHandler(_text, receive_pdf_price)],
             WAIT_URL: [
                 MessageHandler(filters.PHOTO | filters.Document.IMAGE, start_manual_photo),
                 MessageHandler(_text, receive_url),
