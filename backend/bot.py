@@ -67,6 +67,7 @@ from manual_quote import manual_price, normalise_manual_quote, split_manual_inpu
 from scraper import find_listing_url, scrape
 from quote_media import MAX_PHOTOS, photo_path, save_photo
 from quote_pdf import MAX_PDF_BYTES, parse_quote_pdf
+from vin_images import add_pdf_vin_images
 from storage import (
     EDITABLE_SETTINGS as _EDITABLE,
     close_draft,
@@ -455,6 +456,8 @@ def _pdf_photo_keyboard(draft_id: str, data: dict) -> InlineKeyboardMarkup:
         rows.append([InlineKeyboardButton(f"Отправить КП с фото ({len(selected)})",
                                           callback_data=f"pdfkp:{draft_id}:send")])
     rows.append([InlineKeyboardButton("Загрузить свои фото", callback_data=f"pdfkp:{draft_id}:upload")])
+    if data.get("vin_images_status") in ("unconfigured", "unavailable") and not data["photos"]:
+        rows.append([InlineKeyboardButton("Открыть mb.vin", url="https://mb.vin/")])
     rows.append([InlineKeyboardButton("Отправить КП без фото", callback_data=f"pdfkp:{draft_id}:text")])
     rows.append([InlineKeyboardButton("Только запись в таблицу", callback_data=f"pdfkp:{draft_id}:skip")])
     return InlineKeyboardMarkup(rows)
@@ -462,8 +465,10 @@ def _pdf_photo_keyboard(draft_id: str, data: dict) -> InlineKeyboardMarkup:
 
 async def _offer_pdf_photos(chat_id: int, user_id: int, draft_id: str, data: dict, ctx) -> int:
     data["photos"] = [ref for ref in data.get("photos", []) if (p := photo_path(ref)) and p.is_file()]
+    renders = set(data.get("vin_render_photos", []))
     previews = [
-        InputMediaPhoto(InputFile(photo_path(ref).read_bytes(), filename="car.jpg"), caption=f"Фото {i + 1}")
+        InputMediaPhoto(InputFile(photo_path(ref).read_bytes(), filename="car.jpg"),
+                        caption=f"Рендер по VIN {i + 1}" if ref in renders else f"Фото {i + 1}")
         for i, ref in enumerate(data["photos"])
     ]
     for offset in range(0, len(previews), 10):
@@ -801,6 +806,7 @@ async def receive_pdf(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     except (ValueError, TelegramError) as exc:
         await wait.edit_text(f"❌ {exc}")
         return WAIT_URL
+    await add_pdf_vin_images(data)
     ctx.user_data.clear()
     ctx.user_data.update(data)
     if data["price_eur"] is None:
@@ -812,10 +818,20 @@ async def receive_pdf(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         return PDF_PRICE
     await wait.edit_text(
         f"<b>{escape(data['title'])}</b> · {fmt_eur(data['price_eur'])}\n"
-        f"Фото в PDF: {len(data['photos'])}\n\nВыберите направление:",
+        f"{_pdf_images_summary(data)}\n\nВыберите направление:",
         parse_mode="HTML", reply_markup=_direction_kb(),
     )
     return ASK_DIRECTION
+
+
+def _pdf_images_summary(data: dict) -> str:
+    if data.get("vin_render_photos"):
+        return f"Рендеры по VIN: {len(data['vin_render_photos'])}"
+    if data.get("vin_images_status") == "unavailable":
+        return "Рендеры по VIN недоступны. Свои фото можно добавить позже."
+    if data.get("vin_images_status") == "unconfigured":
+        return "Поиск рендеров по VIN пока не подключён. Свои фото можно добавить позже."
+    return f"Фото в PDF: {len(data['photos'])}"
 
 
 async def receive_pdf_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
@@ -828,7 +844,7 @@ async def receive_pdf_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> i
     data["price_eur"] = price
     await update.message.reply_text(
         f"<b>{escape(data['title'])}</b> · {fmt_eur(price)}\n"
-        f"Фото в PDF: {len(data['photos'])}\n\nВыберите направление:",
+        f"{_pdf_images_summary(data)}\n\nВыберите направление:",
         parse_mode="HTML", reply_markup=_direction_kb(),
     )
     return ASK_DIRECTION

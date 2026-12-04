@@ -54,6 +54,7 @@ from kpsend import CONTACT, build_captions, delivery_for, pick_photos, send_kp
 from manual_quote import manual_price, normalise_manual_quote, split_manual_input
 from quote_media import MAX_PHOTOS, photo_path, save_photo
 from quote_pdf import MAX_PDF_BYTES, parse_quote_pdf
+from vin_images import add_pdf_vin_images
 from scraper import find_listing_url, scrape
 from sheets import append_quote_row, update_car_row
 from storage import (
@@ -261,6 +262,8 @@ def _car_payload(d: dict) -> dict:
         "fuel":      d.get("fuel", ""),
         "gearbox":   d.get("gearbox", ""),
         "photos":    [_web_photo(ref) for ref in d.get("photos", [])],
+        "vin_render_photos": [_web_photo(ref) for ref in d.get("vin_render_photos", [])],
+        "vin_images_status": d.get("vin_images_status", ""),
         "features":  d.get("features", []),
         "source":    d.get("source", ""),
         "url":       d.get("url", ""),
@@ -406,6 +409,7 @@ async def parse_pdf(file: UploadFile = File(...), user: dict = Depends(current_u
         data = await asyncio.to_thread(parse_quote_pdf, await file.read(MAX_PDF_BYTES + 1))
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    await add_pdf_vin_images(data)
     return _new_draft(data, user)
 
 
@@ -420,6 +424,8 @@ async def pdf_photos(draft_id: str, photos: list[UploadFile] = File(...), user: 
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     data["photos"] = data["all_photos"] = photos_from_upload
+    data.pop("vin_render_photos", None)
+    data.pop("vin_images_status", None)
     return _new_draft(data, user)
 
 
@@ -518,6 +524,7 @@ async def preview(req: PreviewReq, user: dict = Depends(current_user)):
         save_draft(req.draft_id, rec["user_id"], rec["chat_id"], rec["data"])
 
     # Номер лота присваивается при записи в таблицу — в предпросмотре его ещё нет
+    d["kp_has_vin_renders"] = any(_web_photo(ref) in req.photos for ref in d.get("vin_render_photos", []))
     parts = build_kp_parts(d, total_rub(d), options, "—", CONTACT,
                            util_reduced=util_is_reduced(d),
                            country=d.get("kp_country") or get_setting("kp_country") or "",

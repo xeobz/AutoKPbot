@@ -375,6 +375,8 @@ def build_kp_parts(
     specs = build_spec_lines(d, country, delivery)
     if specs:
         top += [""] + specs
+    if d.get("kp_has_vin_renders"):
+        top += ["", "Изображения заводской конфигурации по VIN."]
 
     tail = ["", price_line, footer, "",
             _order_link(contact, order_emoji_id, order_emoji_fallback)]

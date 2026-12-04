@@ -857,10 +857,16 @@ function confirmBlock() {
 /* --- 9. Фото --- */
 function photosBlock() {
   const all = (st.car && st.car.photos) || [];
+  const vinRenders = st.car.vin_render_photos?.length;
   return h('section', { class: 'card card-pad' },
     h('h2', { class: 'card-title', text: 'Фото для КП' }),
+    vinRenders ? h('p', { class: 'hint small', text: 'Заводские рендеры по VIN. Можно выбрать их или загрузить свои фото.' }) : null,
+    st.car.vin_images_status === 'unavailable'
+      ? h('p', { class: 'hint small', text: 'Рендеры по VIN недоступны.' }) : null,
+    ['unconfigured', 'unavailable'].includes(st.car.vin_images_status) && !all.length
+      ? h('a', { href: 'https://mb.vin/', target: '_blank', rel: 'noopener noreferrer', text: 'Открыть mb.vin' }) : null,
     st.car.source === 'pdf' ? frag(
-      fileField('Загрузить свои фото вместо фото из PDF', 'image/*', true,
+      fileField('Загрузить свои фото', 'image/*', true,
         replacePdfPhotos, '', st.uploadingPhotos || st.submitting),
       st.uploadingPhotos ? stateLoading('Загружаем фотографии…') : null,
       st.photoUploadError ? errBox(st.photoUploadError) : null,

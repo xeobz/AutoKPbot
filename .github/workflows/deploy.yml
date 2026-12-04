@@ -34,6 +34,7 @@ jobs:
             GOOGLE_CREDENTIALS=credentials.json
             WEB_APP_URL=${{ secrets.WEB_APP_URL }}
             CLIENT_BOT_TOKEN=${{ secrets.CLIENT_BOT_TOKEN }}
+            MERCEDES_VEHICLE_IMAGES_KEY=${{ secrets.MERCEDES_VEHICLE_IMAGES_KEY }}
             EOF
 
             # ── Записываем credentials.json из base64-secret ───────────────

@@ -170,14 +170,14 @@ async def send_kp(
     Возвращает данные для последующей замены фото или None, если фото не было.
     """
     token = new_snapshot_token()
-    parts, parts_plain = await build_captions(d, car_num, contact, lot_url=snapshot_url(token))
-    caption, caption_plain = parts[0], parts_plain[0]
-    rest, rest_plain = parts[1:], parts_plain[1:]
-
     all_photos = d.get("photos", []) or []
     chosen = [_telegram_photo(u) for u in (pick_photos(all_photos) if photos is None else photos)]
     local = {ref: path for ref in chosen if ref in all_photos and (path := photo_path(ref)) and path.is_file()}
     chosen = [ref for ref in chosen if not ref.startswith(LOCAL_PHOTO_PREFIX) or ref in local]
+    d["kp_has_vin_renders"] = bool(set(chosen).intersection(d.get("vin_render_photos", [])))
+    parts, parts_plain = await build_captions(d, car_num, contact, lot_url=snapshot_url(token))
+    caption, caption_plain = parts[0], parts_plain[0]
+    rest, rest_plain = parts[1:], parts_plain[1:]
 
     # Снимок пишем до отправки: если Telegram упадёт на альбоме, КП всё равно
     # уйдёт текстом со ссылкой, и ссылка должна вести на существующий снимок

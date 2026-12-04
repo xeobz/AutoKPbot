@@ -7,6 +7,7 @@ from decimal import Decimal
 import fitz
 
 from quote_media import MAX_PHOTOS, save_photo
+from vin_images import extract_vin
 
 
 MAX_PDF_BYTES = 15 * 1024 * 1024
@@ -139,6 +140,7 @@ def parse_quote_pdf(data: bytes) -> dict:
         fuel = {"diesel": "Дизель", "benzin": "Бензин", "elektro": "Электро"}
         return dict(
             source="pdf", title=title, car_name=title, make=make, model=model, price_eur=price,
+            vin=extract_vin(text),
             year=year[1] if year else "", mileage=None,
             fuel=fuel.get(fuel_match[1].lower(), "") if fuel_match else "",
             engine_l=round(int(re.sub(r"\D", "", engine[1])) / 1000, 1) if engine else None,
