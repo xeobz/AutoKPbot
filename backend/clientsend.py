@@ -10,6 +10,7 @@ from telegram import Bot, InputFile
 
 import presentation
 from storage import get_client_profile, get_job, get_setting, get_snapshot, set_job_status
+from kpsend import delivery_for
 
 log = logging.getLogger("autokp.client")
 
@@ -38,7 +39,7 @@ async def deliver_job(bot: Bot, job_id: str) -> bool:
             snapshot, job["formats"], job["layout"],
             markup_rub=job["markup_rub"],
             logo_path=(profile.get("logo_path") or "") if job.get("with_logo", 1) else "",
-            country=get_setting("kp_country") or "",
+            country=(snapshot.get("data") or {}).get("kp_country") or get_setting("kp_country") or "",
             delivery=_delivery(snapshot),
         )
         if "story" in files:
@@ -65,5 +66,4 @@ async def deliver_job(bot: Bot, job_id: str) -> bool:
 
 
 def _delivery(snapshot: dict) -> str:
-    key = "kp_delivery_msk" if snapshot.get("direction") == "msk" else "kp_delivery"
-    return get_setting(key) or ""
+    return delivery_for(snapshot)

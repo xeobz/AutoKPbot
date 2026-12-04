@@ -15,6 +15,7 @@ from PIL import Image
 from pydantic import BaseModel
 
 import presentation
+from kpsend import delivery_for
 from storage import (get_client_profile, get_job, get_setting, get_snapshot,
                      save_client_design, set_job_status, update_job_layout)
 
@@ -66,8 +67,7 @@ def _owned(job_id: str, user_id: int) -> tuple[dict, dict]:
 
 
 def _delivery(snapshot: dict) -> str:
-    key = "kp_delivery_msk" if snapshot.get("direction") == "msk" else "kp_delivery"
-    return get_setting(key) or ""
+    return delivery_for(snapshot)
 
 
 @router.get("/jobs/{job_id}")
@@ -80,7 +80,7 @@ async def job_info(job_id: str, user_id: int = Depends(client_user)):
         "status": job["status"],
         "formats": job["formats"],
         "title": " ".join(x for x in (deck.make, deck.model.replace("‑", "-")) if x),
-        "price": presentation.rub(deck.price),
+        "price": deck.price_text,
         "layout": job["layout"],
         "designs": [{"id": k, **v} for k, v in presentation.DESIGNS.items()],
         "design": presentation.design_id(job["layout"]),
@@ -154,7 +154,8 @@ async def job_preview(job_id: str, fmt: str, design: str = "", cover: int = 0):
             if profile.get("logo_path") and job.get("with_logo", 1) else "")
     logo_path = profile.get("logo_path") or ""
     deck = presentation.Deck(snapshot, job["markup_rub"], logo,
-                             get_setting("kp_country") or "", _delivery(snapshot),
+                             (snapshot.get("data") or {}).get("kp_country") or get_setting("kp_country") or "",
+                             _delivery(snapshot),
                              font_url="/api/client/font",
                              logo_light=bool(logo) and presentation.logo_is_light(logo_path))
 

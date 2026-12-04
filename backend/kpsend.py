@@ -8,10 +8,11 @@ import os
 import re
 
 import httpx
-from telegram import InputMediaPhoto
+from telegram import InputFile, InputMediaPhoto
+from quote_media import PREFIX as LOCAL_PHOTO_PREFIX, photo_path
 
 from ai import build_options, build_title, selected_model
-from calc import total_rub, util_is_reduced
+from calc import CITY_DESTINATIONS, calc_minsk, total_rub, util_is_reduced
 from kp import brand_candidates, build_kp_parts
 from storage import (get_brand_emoji, get_float, get_optional, get_setting,
                      new_snapshot_token, save_snapshot)
@@ -25,7 +26,10 @@ log = logging.getLogger("autokp.kp")
 
 def delivery_for(d: dict) -> str:
     """Срок доставки: у ЕС-МСК свой, остальные направления идут по общему."""
-    key = "kp_delivery_msk" if d.get("direction") == "msk" else "kp_delivery"
+    key = {
+        "msk": "kp_delivery_msk", "bishkek": "kp_delivery_bishkek",
+        "bishkek_city": "kp_delivery_bishkek",
+    }.get(d.get("direction"), "kp_delivery")
     return get_setting(key) or ""
 
 
@@ -115,7 +119,7 @@ async def build_captions(
     # Льготный утиль положен не всякой машине — от этого зависит подпись под ценой
     reduced = util_is_reduced(d)
     # Страна и срок доставки — из настроек: от объявления они не зависят
-    country  = get_setting("kp_country") or ""
+    country  = d.get("kp_country") or get_setting("kp_country") or ""
     delivery = delivery_for(d)
 
     with_emoji = build_kp_parts(
@@ -171,12 +175,17 @@ async def send_kp(
     rest, rest_plain = parts[1:], parts_plain[1:]
 
     all_photos = d.get("photos", []) or []
-    chosen     = [_telegram_photo(u) for u in (photos or pick_photos(all_photos))]
+    chosen = [_telegram_photo(u) for u in (pick_photos(all_photos) if photos is None else photos)]
+    local = {ref: path for ref in chosen if ref in all_photos and (path := photo_path(ref)) and path.is_file()}
+    chosen = [ref for ref in chosen if not ref.startswith(LOCAL_PHOTO_PREFIX) or ref in local]
 
     # Снимок пишем до отправки: если Telegram упадёт на альбоме, КП всё равно
     # уйдёт текстом со ссылкой, и ссылка должна вести на существующий снимок
     try:
         total = total_rub(d)
+        if d.get("direction") in CITY_DESTINATIONS:
+            c = calc_minsk(d)
+            d.update(kp_price_eur=c["m"], kp_rub_per_eur=c["n"] * c["p"])
         save_snapshot(
             token, car_num, d.get("direction", ""), round((total or 0) / 1000) * 1000,
             data=d, options=d["kp_options"],
@@ -202,6 +211,9 @@ async def send_kp(
         async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
             for u in urls:
                 try:
+                    if u in local:
+                        downloaded.append(local[u].read_bytes())
+                        continue
                     resp = await client.get(u)
                     if resp.status_code == 200 and resp.content:
                         downloaded.append(resp.content)
@@ -212,13 +224,15 @@ async def send_kp(
         return downloaded
 
     async def _send(text: str) -> list[int]:
+        media = [InputFile(local[ref].read_bytes(), filename="car.jpg") if ref in local else ref
+                 for ref in chosen]
         if len(chosen) == 1:
             msg = await bot.send_photo(
-                chat_id=chat_id, photo=chosen[0], caption=text, parse_mode="HTML"
+                chat_id=chat_id, photo=media[0], caption=text, parse_mode="HTML"
             )
             return [msg.message_id]
-        media = [InputMediaPhoto(media=url) for url in chosen]
-        media[0] = InputMediaPhoto(media=chosen[0], caption=text, parse_mode="HTML")
+        media = [InputMediaPhoto(media=item) for item in media]
+        media[0] = InputMediaPhoto(media=media[0].media, caption=text, parse_mode="HTML")
         msgs = await bot.send_media_group(chat_id=chat_id, media=media)
         return [m.message_id for m in msgs]
 

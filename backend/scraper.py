@@ -65,6 +65,15 @@ def normalise_mobile_de(url: str) -> str:
 
 
 def detect_source(url: str) -> str | None:
+    from dealer_stock import BMW_URL, PORSCHE_URL
+    from mercedes_stock import MERCEDES_URL
+
+    if MERCEDES_URL.match(url):
+        return "mercedes_stock"
+    if BMW_URL.match(url):
+        return "bmw_stock"
+    if PORSCHE_URL.match(url):
+        return "porsche_finder"
     if MOBILE_DE_RE.match(url) or "mobile.de/" in url.lower():
         return SOURCE_MOBILE_DE
     if AUTOSCOUT_RE.match(url) or "autoscout24." in url.lower():
@@ -77,6 +86,14 @@ def find_listing_url(text: str) -> tuple[str, str] | None:
     Ищет в тексте ссылку на объявление. Возвращает (нормализованный_url, источник)
     или None. Первой проверяется mobile.de, затем autoscout24.
     """
+    from dealer_stock import BMW_URL, PORSCHE_URL
+    from mercedes_stock import MERCEDES_URL
+
+    for pattern, source in (
+        (BMW_URL, "bmw_stock"), (PORSCHE_URL, "porsche_finder"), (MERCEDES_URL, "mercedes_stock"),
+    ):
+        if match := pattern.search(text or ""):
+            return match[0], source
     m = MOBILE_DE_RE.search(text or "")
     if m:
         return normalise_mobile_de(m.group(0)), SOURCE_MOBILE_DE
@@ -901,6 +918,12 @@ async def scrape_mobile_de(url: str) -> dict:
 async def scrape(url: str) -> dict:
     """Единая точка входа: сам определяет площадку по ссылке."""
     source = detect_source(url)
+    if source == "mercedes_stock":
+        from mercedes_stock import scrape_mercedes
+        return await scrape_mercedes(url)
+    if source in ("bmw_stock", "porsche_finder"):
+        from dealer_stock import scrape_stock
+        return await scrape_stock(url, source)
     if source == SOURCE_AUTOSCOUT:
         from autoscout24 import scrape_autoscout24
         return await scrape_autoscout24(url)

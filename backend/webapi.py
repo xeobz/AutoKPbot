@@ -43,12 +43,14 @@ from calc import (
     default_logistics,
     netto,
     total_rub,
+    total_label,
+    parse_bishkek_rf,
     util_is_reduced,
 )
 from kp import CAPTION_LIMIT, build_kp_parts, tg_len
 from kpsend import CONTACT, build_captions, delivery_for, pick_photos, send_kp
 from scraper import find_listing_url, scrape
-from sheets import append_car_row, append_kult40_row, append_msk_row, update_car_row
+from sheets import append_quote_row, update_car_row
 from storage import (
     EDITABLE_SETTINGS,
     SETTING_CHOICES,
@@ -187,6 +189,7 @@ class CalcReq(BaseModel):
     rate_markup: float = 1.0     # наценка к утреннему курсу USDT→₽
     customs_tks_rub: float = 0
     evacuator_rub: float = 0
+    bishkek_rf_text: str = ""
 
 
 class PreviewReq(CalcReq):
@@ -234,6 +237,9 @@ def _car_payload(d: dict) -> dict:
         "mileage":   d.get("mileage"),
         "color":     d.get("color", ""),
         "price_eur": d.get("price_eur"),
+        "price_original": d.get("price_original"),
+        "price_currency": d.get("price_currency"),
+        "fx_quote": d.get("fx_quote"),
         "power_hp":  d.get("power_hp"),
         "engine_l":  d.get("engine_l"),
         "fuel":      d.get("fuel", ""),
@@ -249,6 +255,12 @@ def _apply_request(base: dict, req: CalcReq) -> dict:
     """Черновик + выбор менеджера → данные для расчёта."""
     if req.direction not in DIRECTIONS:
         raise HTTPException(400, f"Неизвестное направление: {req.direction}")
+    if req.direction == "bishkek_rf":
+        try:
+            fields = parse_bishkek_rf(req.bishkek_rf_text)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {**base, "direction": req.direction, "bishkek_rf": fields}
     # 1.0 — без НДС, 2.0 — заведомо больше любой реальной ставки
     if not (1.0 <= req.vat <= 2.0):
         raise HTTPException(400, "НДС должен быть от 0% до 100%")
@@ -299,12 +311,8 @@ def _rates_payload() -> dict:
 
 async def _write_row(d: dict) -> tuple[int, int]:
     """Запись строки в нужный лист (gspread блокирующий — уводим в поток)."""
-    writer = {
-        "kult40": append_kult40_row,
-        "msk":    append_msk_row,
-    }.get(d.get("direction", "minsk"), append_car_row)
     try:
-        return await asyncio.to_thread(writer, d)
+        return await asyncio.to_thread(append_quote_row, d)
     except Exception as e:
         raise HTTPException(502, f"Не удалось записать в таблицу: {e}")
 
@@ -329,7 +337,7 @@ async def me(user: dict = Depends(current_user)):
 async def parse(req: ParseReq, user: dict = Depends(current_user)):
     found = find_listing_url(req.url or "")
     if not found:
-        raise HTTPException(400, "Нужна ссылка с mobile.de или autoscout24")
+        raise HTTPException(400, "Нужна ссылка с mobile.de, AutoScout24, BMW Stock Locator, Porsche Finder или Mercedes-Benz Store")
     url, source = found
 
     try:
@@ -356,8 +364,9 @@ async def calc_endpoint(req: CalcReq, user: dict = Depends(current_user)):
     d   = _apply_request(rec["data"], req)
     return {
         "total_rub":        total_rub(d),
+        "total_label":      total_label(d),
         "rows":             card_rows(d),
-        "buyback_options":  buyback_options(netto(d)),
+        "buyback_options":  [] if req.direction == "bishkek_rf" else buyback_options(netto(d)),
         "buyback_min_eur":  get_float("buyback_min_eur", 2500),
         # Льготный утиль — подпись на кнопке выбора у Культ40 и МСК
         "util_reduced_rub": get_float("util_fixed_rub", 5200),
@@ -393,7 +402,7 @@ async def preview(req: PreviewReq, user: dict = Depends(current_user)):
     # Номер лота присваивается при записи в таблицу — в предпросмотре его ещё нет
     parts = build_kp_parts(d, total_rub(d), options, "—", CONTACT,
                            util_reduced=util_is_reduced(d),
-                           country=get_setting("kp_country") or "",
+                           country=d.get("kp_country") or get_setting("kp_country") or "",
                            delivery=delivery_for(d))
     # В предпросмотре показываем текст как его увидит клиент — без HTML-разметки
     plain = [html_lib.unescape(re.sub(r"<[^>]+>", "", p)) for p in parts]
@@ -489,6 +498,7 @@ async def history_item(item_id: int, user: dict = Depends(current_user)):
         "data":      payload,
         "rows":      card_rows(data),
         "total_rub": total_rub(data),
+        "total_label": total_label(data),
         "fields":    fields,
         "car":       _car_payload(data),
     }
@@ -553,6 +563,7 @@ async def history_edit(item_id: int, req: HistoryEditReq, user: dict = Depends(c
     return {
         "rows":      card_rows(data),
         "total_rub": total_rub(data),
+        "total_label": total_label(data),
         "sheet_error": sheet_error,
     }
 
@@ -562,6 +573,8 @@ async def history_send_kp(item_id: int, req: PhotosReq, user: dict = Depends(cur
     rec = get_history_by_id(item_id)
     if not rec:
         raise HTTPException(404, "Запись не найдена")
+    if rec["user_id"] != user["id"] and not user["is_admin"]:
+        raise HTTPException(403, "Это чужая запись")
     data = json.loads(rec["data_json"])
     sent = await _send(user["id"], rec["car_num"], data, req.photos)
     if not sent:

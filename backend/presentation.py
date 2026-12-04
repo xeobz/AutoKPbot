@@ -568,6 +568,17 @@ class Deck:
         self.d = d
         self.make, self.model, self.engine_tag = split_title(d.get("kp_title") or d.get("title") or "")
         self.price = int(snapshot["price_rub"]) + max(0, int(markup_rub or 0))
+        from calc import CITY_DESTINATIONS, fmt_quote_eur
+
+        destination = CITY_DESTINATIONS.get(snapshot.get("direction"))
+        self.price_label = "Цена" if destination else "Цена под ключ"
+        self.price_note = destination or (
+            "в РФ через Бишкек" if snapshot.get("direction") in ("bishkek", "bishkek_rf")
+            else "в Москве · таможня и утильсбор включены"
+        )
+        self.price_text = rub(self.price)
+        if destination and d.get("kp_price_eur") is not None:
+            self.price_text = fmt_quote_eur(d["kp_price_eur"] + max(0, markup_rub or 0) / d["kp_rub_per_eur"])
         self.logo_src = logo_src
         self.cover = cover_specs(d)
         self.story = story_specs(d)
@@ -593,8 +604,8 @@ class Deck:
         return "".join(f'<span class="chip">{E(c)}</span>' for c in self.chips)
 
     def price_block(self) -> str:
-        return (f'<div class="price-label">Цена под ключ</div><div class="price">{rub(self.price)}</div>'
-                f'<div class="price-note">в Москве · таможня и утильсбор включены</div>')
+        return (f'<div class="price-label">{E(self.price_label)}</div><div class="price">{E(self.price_text)}</div>'
+                f'<div class="price-note">{E(self.price_note)}</div>')
 
     def title_block(self) -> str:
         make = f'<div class="h-make">{E(self.make)}</div>' if self.make else ""
@@ -769,6 +780,11 @@ def crop_dealer_frame(img: Image.Image) -> Image.Image:
 
 async def cached_photo(url: str) -> Path | None:
     """Фото объявления на диске: скачано, без рамки дилера, не больше 2000px."""
+    from quote_media import PREFIX, photo_path
+
+    if url.startswith(PREFIX):
+        local = photo_path(url)
+        return local if local and local.is_file() else None
     PHOTO_CACHE.mkdir(parents=True, exist_ok=True)
     path = PHOTO_CACHE / (hashlib.sha1(url.encode()).hexdigest() + ".jpg")
     if path.exists():

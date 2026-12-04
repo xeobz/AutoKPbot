@@ -6,6 +6,7 @@ Flow:
   customs → util → confirm → Sheets → history → КП
 """
 import asyncio
+from html import escape
 import json
 import logging
 import os
@@ -26,6 +27,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
+    InputFile,
     MenuButtonWebApp,
     ReplyKeyboardMarkup,
     Update,
@@ -43,6 +45,9 @@ from telegram.ext import (
 )
 
 from calc import (
+    CITY_DESTINATIONS,
+    RF_COLUMNS,
+    parse_bishkek_rf,
     DIRECTION_LABELS,
     vat_from_percent,
     vat_percent,
@@ -57,7 +62,11 @@ from calc import (
     total_rub,
 )
 from kpsend import CONTACT, send_kp
+from kp import build_spec_lines
+from manual_quote import manual_price, normalise_manual_quote, split_manual_input
 from scraper import find_listing_url, scrape
+from quote_media import MAX_PHOTOS, photo_path, save_photo
+from quote_pdf import MAX_PDF_BYTES, parse_quote_pdf
 from storage import (
     EDITABLE_SETTINGS as _EDITABLE,
     close_draft,
@@ -89,7 +98,7 @@ from storage import (
     set_setting,
     update_history_data,
 )
-from sheets import append_car_row, append_kult40_row, append_msk_row, update_car_row
+from sheets import append_quote_row, update_car_row
 
 TOKEN    = os.getenv("TELEGRAM_BOT_TOKEN", "")
 # Seed admins from .env (always trusted); DB admins loaded after init_db()
@@ -140,7 +149,10 @@ CONTACT  = "@Aleksandr_Montaro"
     ASK_UTIL_CHOICE,     # 29 — утиль: льготный или свой (Культ40 + МСК)
     ASK_UTIL_MANUAL,     # 30 — утиль: ввод суммы
     ASK_RATE,            # 31 — наценка к курсу дня
-) = range(31)
+    MANUAL_INPUT,
+    MANUAL_PRICE,
+    BISHKEK_RF_FORM,
+) = range(34)
 
 # Порядок шагов расчёта — по нему кнопка «Назад» находит предыдущий экран.
 # У каждого направления свой набор вопросов, поэтому цепочки три.
@@ -152,6 +164,10 @@ STEP_CHAIN = {
     "msk":    [ASK_DIRECTION, ASK_RATE, ASK_COUNTERPARTY, ASK_VAT, ASK_BUYBACK,
                ASK_CUSTOMS_TKS, ASK_UTIL_CHOICE, CONFIRM],
 }
+STEP_CHAIN["bishkek"] = STEP_CHAIN["minsk"]
+STEP_CHAIN["bishkek_rf"] = [ASK_DIRECTION, ASK_COUNTERPARTY, BISHKEK_RF_FORM, CONFIRM]
+for _direction in CITY_DESTINATIONS:
+    STEP_CHAIN[_direction] = [ASK_DIRECTION, ASK_RATE, ASK_COUNTERPARTY, ASK_VAT, ASK_BUYBACK, CONFIRM]
 # Ручной ввод — ответвление от экрана с кнопками: назад ведёт к нему
 STEP_PARENT = {
     ASK_VAT_MANUAL:     ASK_VAT,
@@ -205,12 +221,19 @@ RATES_ASK_TIME = time(hour=8, minute=0, tzinfo=MSK)
 _BTN_HISTORY  = "📋 История"
 _BTN_PENDING  = "⏸ Незавершённые"
 _BTN_SETTINGS = "⚙️ Настройки"
+_BTN_MANUAL = "✍️ КП вручную"
 
 # Filter: all keyboard button texts (to exclude from text input handlers)
 _KB_FILTER = filters.Regex(
-    rf"^({re.escape(_BTN_HISTORY)}|{re.escape(_BTN_PENDING)}|{re.escape(_BTN_SETTINGS)})$"
+    rf"^({re.escape(_BTN_HISTORY)}|{re.escape(_BTN_PENDING)}|{re.escape(_BTN_SETTINGS)}|{re.escape(_BTN_MANUAL)})$"
 )
-_link_filter = filters.TEXT & ~filters.COMMAND & filters.Regex(r"mobile\.de|autoscout24\.")
+_link_filter = filters.TEXT & ~filters.COMMAND & filters.Regex(
+    r"mobile\.de|autoscout24\.|bmw\.(?:sk|cz|hu)/|finder\.porsche\.com/|mercedes-benz\.de/"
+)
+_pdf_filter = filters.Document.PDF | filters.Document.FileExtension("pdf")
+_pdf_photo_lock = asyncio.Lock()
+_pdf_sending: set[str] = set()
+_LOCAL_QUOTE_SOURCES = {"pdf", "manual"}
 
 
 # ── Keyboard helpers ──────────────────────────────────────────────────────────
@@ -220,9 +243,9 @@ def _main_kb(is_admin: bool = False) -> ReplyKeyboardMarkup:
     if is_admin:
         row.append(_BTN_SETTINGS)
     return ReplyKeyboardMarkup(
-        [row],
+        [row, [_BTN_MANUAL]],
         resize_keyboard=True,
-        input_field_placeholder="Вставьте ссылку mobile.de или autoscout24…",
+        input_field_placeholder="Ссылка, PDF или КП вручную",
     )
 
 
@@ -256,7 +279,7 @@ def _build_card(d: dict, title: str = "📋 <b>Итоговая карточка
     """Карточка расчёта. Строки считает calc.py — те же, что видит веб."""
     head = [title, ""] if title else []
     head += [
-        f"🚗 <b>{d.get('car_name', '—')}</b>",
+        f"🚗 <b>{escape(d.get('car_name', '—'))}</b>",
         f"📍 Направление: {DIRECTION_LABELS.get(d.get('direction', 'minsk'), '—')}",
         f"👤 Контрагент: {d.get('counterparty', '—')}",
         f"🔗 <a href=\"{d.get('url','')}\">Объявление</a>",
@@ -309,6 +332,15 @@ def _build_buyback_keyboard(h: float) -> InlineKeyboardMarkup:
 
 
 def _history_edit_kb(direction: str = "minsk") -> InlineKeyboardMarkup:
+    if direction in CITY_DESTINATIONS or direction == "bishkek_rf":
+        rows = [[InlineKeyboardButton("✏️ Контрагент", callback_data="hedit:counterparty")]]
+        if direction in CITY_DESTINATIONS:
+            rows.append([InlineKeyboardButton("✏️ Выкуп %", callback_data="hedit:buyback_pct")])
+        rows.extend([
+            [InlineKeyboardButton("📄 Сгенерировать КП", callback_data="hedit:gen_kp")],
+            [InlineKeyboardButton("⬅️ К списку", callback_data="hist:back")],
+        ])
+        return InlineKeyboardMarkup(rows)
     if direction == "kult40":
         return InlineKeyboardMarkup([
             [InlineKeyboardButton("✏️ Эвакуатор ₽",   callback_data="hedit:evacuator_rub"),
@@ -353,10 +385,10 @@ async def _send_kp(chat_id: int, car_num: int, d: dict, bot) -> dict | None:
     return await send_kp(bot, chat_id, car_num, d)
 
 
-async def _send_kp_with_status(query, chat_id: int, car_num, data: dict, bot):
+async def _send_kp_with_status(query, chat_id: int, car_num, data: dict, bot, *, photos=None):
     await query.edit_message_text("⏳ Генерирую КП…")
     try:
-        result = await _send_kp(chat_id, car_num, data, bot)
+        result = await send_kp(bot, chat_id, car_num, data, photos=photos)
     except Exception:
         logging.getLogger(__name__).exception("Ошибка отправки КП #%s", car_num)
         await query.edit_message_text("❌ Не удалось отправить КП. Повторите отправку из истории.")
@@ -411,6 +443,156 @@ def _photo_choice_kb(draft_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def _pdf_photo_keyboard(draft_id: str, data: dict) -> InlineKeyboardMarkup:
+    selected = data.get("_pdf_selected", [])
+    numbered = [
+        InlineKeyboardButton(f"{'✓ ' if ref in selected else ''}{i + 1}", callback_data=f"pdfkp:{draft_id}:{i}")
+        for i, ref in enumerate(data["photos"])
+    ]
+    rows = [numbered[i:i + 6] for i in range(0, len(numbered), 6)]
+    if selected:
+        rows.append([InlineKeyboardButton(f"Отправить КП с фото ({len(selected)})",
+                                          callback_data=f"pdfkp:{draft_id}:send")])
+    rows.append([InlineKeyboardButton("Загрузить свои фото", callback_data=f"pdfkp:{draft_id}:upload")])
+    rows.append([InlineKeyboardButton("Отправить КП без фото", callback_data=f"pdfkp:{draft_id}:text")])
+    rows.append([InlineKeyboardButton("Только запись в таблицу", callback_data=f"pdfkp:{draft_id}:skip")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _offer_pdf_photos(chat_id: int, user_id: int, draft_id: str, data: dict, ctx) -> int:
+    data["photos"] = [ref for ref in data.get("photos", []) if (p := photo_path(ref)) and p.is_file()]
+    previews = [
+        InputMediaPhoto(InputFile(photo_path(ref).read_bytes(), filename="car.jpg"), caption=f"Фото {i + 1}")
+        for i, ref in enumerate(data["photos"])
+    ]
+    for offset in range(0, len(previews), 10):
+        group = previews[offset:offset + 10]
+        try:
+            if len(group) == 1:
+                await ctx.bot.send_photo(chat_id, group[0].media, caption=group[0].caption)
+            else:
+                await ctx.bot.send_media_group(chat_id, group)
+        except TelegramError:
+            logging.getLogger(__name__).warning("Не удалось показать фото PDF, черновик %s", draft_id)
+    save_draft(draft_id, user_id, chat_id, data)
+    panel = await ctx.bot.send_message(
+        chat_id, "Отметьте номера нужных кадров или отправьте свои фото в этот чат. "
+        "Свои фото сразу попадут в подборку, их тоже можно снять с выбора.",
+        reply_markup=_pdf_photo_keyboard(draft_id, data),
+    )
+    data["_pdf_panel"] = panel.message_id
+    save_draft(draft_id, user_id, chat_id, data)
+    ctx.user_data["_pdf_draft"] = draft_id
+    return PHOTO_CHOICE
+
+
+def _owned_pdf_draft(draft_id: str, update: Update) -> dict | None:
+    rec = get_draft(draft_id)
+    if (rec and rec["status"] == "open" and rec["data"].get("source") in _LOCAL_QUOTE_SOURCES
+            and rec["user_id"] == update.effective_user.id and rec["chat_id"] == update.effective_chat.id):
+        return rec
+    return None
+
+
+async def pdf_photo_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    _, draft_id, action = query.data.split(":")
+    async with _pdf_photo_lock:
+        rec = _owned_pdf_draft(draft_id, update)
+        if not rec or draft_id in _pdf_sending:
+            await query.answer("Черновик закрыт или уже отправляется.")
+            return PHOTO_CHOICE
+        data = rec["data"]
+        selected = data.setdefault("_pdf_selected", [])
+        if action == "upload":
+            ctx.user_data["_pdf_draft"] = draft_id
+            await query.answer()
+            await query.message.reply_text("Отправьте фото или альбом в этот чат.")
+            return PHOTO_CHOICE
+        if action.isdecimal():
+            index = int(action)
+            if index >= len(data["photos"]):
+                await query.answer("Фото больше недоступно.")
+                return PHOTO_CHOICE
+            ref = data["photos"][index]
+            if ref in selected:
+                selected.remove(ref)
+            elif len(selected) < 10:
+                selected.append(ref)
+            else:
+                await query.answer("В один КП можно добавить до 10 фото.")
+                return PHOTO_CHOICE
+            save_draft(draft_id, rec["user_id"], rec["chat_id"], data)
+            ctx.user_data["_pdf_draft"] = draft_id
+            await query.answer()
+            await query.edit_message_reply_markup(reply_markup=_pdf_photo_keyboard(draft_id, data))
+            return PHOTO_CHOICE
+        if action == "send" and not selected:
+            await query.answer("Сначала выберите фото.")
+            return PHOTO_CHOICE
+        await query.answer()
+        _pdf_sending.add(draft_id)
+    try:
+        if action == "skip":
+            await query.edit_message_text("✅ Сохранено в таблице. КП можно сформировать из истории.")
+            sent = True
+        else:
+            sent, _ = await _send_kp_with_status(
+                query, rec["chat_id"], data["car_num"], data, ctx.bot,
+                photos=selected if action == "send" else [],
+            )
+        if sent:
+            close_draft(draft_id)
+            if ctx.user_data.get("_pdf_draft") == draft_id:
+                ctx.user_data.pop("_pdf_draft")
+            return WAIT_URL
+        await query.edit_message_reply_markup(reply_markup=_pdf_photo_keyboard(draft_id, data))
+        return PHOTO_CHOICE
+    finally:
+        _pdf_sending.discard(draft_id)
+
+
+async def _photo_bytes(message) -> bytes:
+    attachment = message.photo[-1] if message.photo else message.document
+    if (attachment.file_size or 0) > MAX_PDF_BYTES:
+        raise ValueError("Фото должно быть не больше 15 МБ.")
+    file = await attachment.get_file()
+    raw = bytes(await file.download_as_bytearray())
+    if len(raw) > MAX_PDF_BYTES:
+        raise ValueError("Фото должно быть не больше 15 МБ.")
+    return raw
+
+
+async def receive_pdf_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    draft_id = ctx.user_data.get("_pdf_draft", "")
+    if not draft_id or not _owned_pdf_draft(draft_id, update):
+        await update.message.reply_text("Откройте выбор фото для этого расчёта.")
+        return PHOTO_CHOICE
+    try:
+        raw = await _photo_bytes(update.message)
+        async with _pdf_photo_lock:
+            rec = _owned_pdf_draft(draft_id, update)
+            if not rec or draft_id in _pdf_sending:
+                return PHOTO_CHOICE
+            data = rec["data"]
+            if len(data["photos"]) >= MAX_PHOTOS:
+                await update.message.reply_text(f"Лимит — {MAX_PHOTOS} фото в подборке.")
+                return PHOTO_CHOICE
+            ref = await asyncio.to_thread(save_photo, raw)
+            data["photos"].append(ref)
+            selected = data.setdefault("_pdf_selected", [])
+            if len(selected) < 10:
+                selected.append(ref)
+            save_draft(draft_id, rec["user_id"], rec["chat_id"], data)
+            await ctx.bot.edit_message_reply_markup(
+                chat_id=rec["chat_id"], message_id=data["_pdf_panel"],
+                reply_markup=_pdf_photo_keyboard(draft_id, data),
+            )
+    except (TelegramError, ValueError, OSError):
+        await update.message.reply_text("Не удалось добавить фото. Пришлите его ещё раз.")
+    return PHOTO_CHOICE
+
+
 async def _offer_photo_choice(chat_id: int, user_id: int, car_num: int, d: dict, ctx) -> int:
     """
     После записи в таблицу предлагаем выбрать фото:
@@ -419,6 +601,10 @@ async def _offer_photo_choice(chat_id: int, user_id: int, car_num: int, d: dict,
     """
     data = dict(d)
     data["car_num"] = car_num
+    if data.get("source") in _LOCAL_QUOTE_SOURCES:
+        if data["source"] == "manual":
+            data["_pdf_selected"] = list(data.get("photos", [])[:10])
+        return await _offer_pdf_photos(chat_id, user_id, uuid.uuid4().hex[:12], data, ctx)
 
     if not WEB_APP_URL:
         await _send_kp(chat_id, car_num, data, ctx.bot)
@@ -493,7 +679,8 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     user     = update.effective_user
     is_admin = user.id in ADMIN_IDS
     await update.message.reply_text(
-        "👋 Привет! Отправь ссылку с <b>mobile.de</b> или <b>autoscout24</b> — начнём расчёт.\n\n"
+        "👋 Привет! Отправь PDF с конфигурацией или ссылку с <b>mobile.de, AutoScout24, "
+        "BMW Stock Locator, Porsche Finder</b> или <b>Mercedes-Benz Store</b>.\n\n"
         "Команды:\n"
         "/app — открыть приложение\n"
         "/pending — незавершённые запросы\n"
@@ -507,11 +694,128 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
 # ── Step 1: receive URL ───────────────────────────────────────────────────────
 
+async def cmd_manual(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    ctx.user_data.clear()
+    ctx.user_data["_manual"] = {"photos": []}
+    await update.message.reply_text(
+        "Загрузите фото автомобиля, можно альбомом. Затем пришлите марку, модель, "
+        "характеристики и комплектацию одним сообщением. Цену укажите отдельной строкой, "
+        "например «Цена 55 000 €». Для текстового КП сразу пришлите описание."
+    )
+    return MANUAL_INPUT
+
+
+async def receive_manual_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    draft = ctx.user_data.get("_manual")
+    if draft is None:
+        return WAIT_URL
+    try:
+        async with _pdf_photo_lock:
+            if draft.get("processing") or ctx.user_data.get("_manual") is not draft:
+                return None
+            if len(draft["photos"]) >= 10:
+                await update.message.reply_text("В КП можно загрузить до 10 фото.")
+                return None
+            raw = await _photo_bytes(update.message)
+            draft["photos"].append(await asyncio.to_thread(save_photo, raw))
+    except (ValueError, OSError, TelegramError):
+        await update.message.reply_text("Не удалось прочитать фото. Пришлите JPG или PNG до 15 МБ.")
+        return None
+    if not update.message.media_group_id:
+        await update.message.reply_text(f"Фото добавлено ({len(draft['photos'])}). Можно прислать описание.")
+    return None
+
+
+async def start_manual_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    if "_manual" not in ctx.user_data:
+        await cmd_manual(update, ctx)
+    await receive_manual_photo(update, ctx)
+    return MANUAL_INPUT
+
+
+async def _finish_manual_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE, notes: str, price: float) -> int:
+    async with _pdf_photo_lock:
+        draft = ctx.user_data.get("_manual")
+        if not draft or draft.get("processing"):
+            return None
+        draft["processing"] = True
+        photos = list(draft["photos"])
+    wait = await update.message.reply_text("⏳ Привожу описание к формату КП…")
+    try:
+        data = await normalise_manual_quote(notes, price, photos)
+    except ValueError as exc:
+        await wait.edit_text(str(exc))
+        return MANUAL_INPUT
+    finally:
+        draft.pop("processing", None)
+    if ctx.user_data.get("_manual") is not draft:
+        return None
+    ctx.user_data.pop("_manual")
+    ctx.user_data.update(data)
+    specs = "\n".join(escape(line) for line in build_spec_lines(data))
+    preview = f"<b>{escape(data['title'])}</b> · {fmt_eur(data['price_eur'])}"
+    details = f"\n{specs}" if specs else ""
+    await wait.edit_text(
+        f"{preview}{details}\nФото: {len(photos)}\n\nВыберите направление:",
+        parse_mode="HTML", reply_markup=_direction_kb(),
+    )
+    return ASK_DIRECTION
+
+
+async def receive_manual_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    text = update.message.text or ""
+    if len(text) > 12_000:
+        await update.message.reply_text("Сократите описание до 12 000 символов.")
+        return None
+    try:
+        notes, price = split_manual_input(text)
+    except ValueError as exc:
+        await update.message.reply_text(str(exc))
+        return None
+    if price is None:
+        ctx.user_data["_manual"]["notes"] = notes
+        await update.message.reply_text("Введите полную цену автомобиля в евро.")
+        return MANUAL_PRICE
+    return await _finish_manual_input(update, ctx, notes, price)
+
+
+async def receive_manual_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    try:
+        price = manual_price(update.message.text or "")
+    except ValueError as exc:
+        await update.message.reply_text(str(exc))
+        return None
+    return await _finish_manual_input(update, ctx, ctx.user_data["_manual"]["notes"], price)
+
+
+async def receive_pdf(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    document = update.message.document
+    if (document.file_size or 0) > MAX_PDF_BYTES:
+        await update.message.reply_text("Пришлите PDF размером до 15 МБ.")
+        return WAIT_URL
+    wait = await update.message.reply_text("⏳ Читаю конфигурацию из PDF…")
+    try:
+        file = await document.get_file()
+        data = await asyncio.to_thread(parse_quote_pdf, bytes(await file.download_as_bytearray()))
+    except (ValueError, TelegramError) as exc:
+        await wait.edit_text(f"❌ {exc}")
+        return WAIT_URL
+    ctx.user_data.clear()
+    ctx.user_data.update(data)
+    await wait.edit_text(
+        f"<b>{escape(data['title'])}</b> · {fmt_eur(data['price_eur'])}\n"
+        f"Фото в PDF: {len(data['photos'])}\n\nВыберите направление:",
+        parse_mode="HTML", reply_markup=_direction_kb(),
+    )
+    return ASK_DIRECTION
+
+
 async def receive_url(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     found = find_listing_url(update.message.text or "")
     if not found:
         await update.message.reply_text(
-            "❌ Не нашёл ссылку. Пришли ссылку с <b>mobile.de</b> или <b>autoscout24</b>.",
+            "❌ Пришли ссылку с <b>mobile.de, AutoScout24, BMW Stock Locator, Porsche Finder</b> "
+            "или <b>Mercedes-Benz Store</b>.",
             parse_mode="HTML",
             reply_markup=_main_kb(update.effective_user.id in ADMIN_IDS),
         )
@@ -572,14 +876,9 @@ async def receive_url(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     ctx.user_data["url"] = url
     ctx.user_data["source"] = source
 
-    kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton("🏙 ЕС/Минск",  callback_data="dir:minsk"),
-        InlineKeyboardButton("🏭 Культ40",   callback_data="dir:kult40"),
-        InlineKeyboardButton("🌆 ЕС-МСК",    callback_data="dir:msk"),
-    ]])
     await update.message.reply_text(
         "Выберите <b>направление</b>:",
-        reply_markup=kb,
+        reply_markup=_direction_kb(),
         parse_mode="HTML",
     )
     return ASK_DIRECTION
@@ -608,6 +907,13 @@ async def receive_direction(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> i
     ctx.user_data["epts_rub"]  = tf["epts_rub"]
     # Снимок тарифов: чтобы запись в истории не пересчиталась после их правки
     ctx.user_data["tariffs"]   = tf
+
+    if ctx.user_data.get("source") in _LOCAL_QUOTE_SOURCES:
+        if direction == "bishkek_rf":
+            await _show_step(ASK_COUNTERPARTY, query.edit_message_text, ctx)
+            return ASK_COUNTERPARTY
+        await _show_rate_step(query.edit_message_text, ctx)
+        return ASK_RATE
 
     url = ctx.user_data.get("url", "")
     ctx.user_data["_scraping"] = True
@@ -639,19 +945,27 @@ async def receive_direction(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> i
         "price_eur": price,
     })
 
+    if direction == "bishkek_rf":
+        return await _show_step(ASK_COUNTERPARTY, query.edit_message_text, ctx)
     await _show_rate_step(query.edit_message_text, ctx)
     return ASK_RATE
 
 
-DIR_LABELS = {"minsk": "🏙 ЕС/Минск", "kult40": "🏭 ЕС/Культ40", "msk": "🌆 ЕС-МСК"}
+DIR_LABELS = DIRECTION_LABELS
+
+
+async def _job_akcenta_rates(ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    from akcenta import daily_quotes
+
+    try:
+        await daily_quotes()
+    except ValueError as exc:
+        logging.getLogger(__name__).warning("Обновление Akcenta: %s", exc)
 
 
 def _direction_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🏙 ЕС/Минск",  callback_data="dir:minsk"),
-        InlineKeyboardButton("🏭 Культ40",   callback_data="dir:kult40"),
-        InlineKeyboardButton("🌆 ЕС-МСК",    callback_data="dir:msk"),
-    ]])
+    buttons = [InlineKeyboardButton(label, callback_data=f"dir:{key}") for key, label in DIR_LABELS.items()]
+    return InlineKeyboardMarkup([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
 
 
 async def _show_rate_step(reply, ctx: ContextTypes.DEFAULT_TYPE):
@@ -663,7 +977,7 @@ async def _show_rate_step(reply, ctx: ContextTypes.DEFAULT_TYPE):
             for label, mk in RATE_MARKUPS]
     rows.append(_back_row(ASK_RATE))
     return await reply(
-        f"✅ Нашёл: <b>{d.get('car_name', '')}</b>  ·  "
+        f"✅ Нашёл: <b>{escape(d.get('car_name', ''))}</b>  ·  "
         f"{DIR_LABELS.get(d.get('direction', ''), '')}\n"
         f"💶 Цена: <b>{fmt_eur(d.get('price_eur', 0))}</b>\n\n"
         f"📈 Курс с утра: <b>{base:g} ₽</b> за USDT\n"
@@ -731,6 +1045,9 @@ async def receive_counterparty(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -
 
     ctx.user_data["counterparty"] = f"{counterparty}({manager})"
 
+    if ctx.user_data.get("direction") == "bishkek_rf":
+        return await _show_step(BISHKEK_RF_FORM, update.message.reply_text, ctx)
+
     kb = _vat_kb()
     await update.message.reply_text(
         f"👤 Контрагент: <b>{counterparty}({manager})</b>\n\n"
@@ -739,6 +1056,15 @@ async def receive_counterparty(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -
         parse_mode="HTML",
     )
     return ASK_VAT
+
+
+async def receive_bishkek_rf(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    try:
+        ctx.user_data["bishkek_rf"] = parse_bishkek_rf(update.message.text or "")
+    except ValueError as exc:
+        await update.message.reply_text(str(exc))
+        return BISHKEK_RF_FORM
+    return await _show_step(CONFIRM, update.message.reply_text, ctx)
 
 
 # ── Step 3: VAT ───────────────────────────────────────────────────────────────
@@ -807,6 +1133,11 @@ async def _after_buyback(update_or_query, ctx: ContextTypes.DEFAULT_TYPE, label:
             return await update_or_query.edit_message_text(text, **kw)
         return await update_or_query.message.reply_text(text, **kw)
 
+    if direction in CITY_DESTINATIONS:
+        await reply(_build_card(ctx.user_data), reply_markup=_confirm_kb(),
+                    parse_mode="HTML", disable_web_page_preview=True)
+        return CONFIRM
+
     if direction == "kult40":
         await reply(
             f"✅ Выкуп <b>{label}</b> → <b>{fmt_eur(k)}</b>\n\n"
@@ -832,7 +1163,7 @@ async def _after_buyback(update_or_query, ctx: ContextTypes.DEFAULT_TYPE, label:
     ])
     await reply(
         f"✅ Выкуп <b>{label}</b> → K = <b>{fmt_eur(k)}</b>\n\n"
-        f"Введите <b>таможню РБ</b> в EUR\n(или нажмите «Отложить»):",
+        "Введите <b>сумму таможни</b> в EUR\n(или нажмите «Отложить»):",
         reply_markup=kb,
         parse_mode="HTML",
     )
@@ -971,6 +1302,12 @@ async def receive_util_manual(update: Update, ctx: ContextTypes.DEFAULT_TYPE) ->
 async def _show_step(state: int, reply, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     """Рисует экран нужного шага заново — по нему и работает «Назад»."""
     d = ctx.user_data
+    if state == BISHKEK_RF_FORM:
+        labels = "\n".join(f"{i}. {label}" for i, (_, label) in enumerate(RF_COLUMNS, 1))
+        await reply("Введите данные одним сообщением, по одному значению в строке. "
+                    "Для отсутствующих расходов укажите 0.\n\n" + labels,
+                    reply_markup=_back_kb(BISHKEK_RF_FORM))
+        return BISHKEK_RF_FORM
 
     if state == ASK_DIRECTION:
         await reply("Выберите <b>направление</b>:",
@@ -1002,7 +1339,7 @@ async def _show_step(state: int, reply, ctx: ContextTypes.DEFAULT_TYPE) -> int:
             [InlineKeyboardButton("⏸ Отложить — введу позже", callback_data="customs:defer")],
             _back_row(ASK_CUSTOMS),
         ])
-        await reply("Введите <b>таможню РБ</b> в EUR\n(или нажмите «Отложить»):",
+        await reply("Введите <b>сумму таможни</b> в EUR\n(или нажмите «Отложить»):",
                     reply_markup=kb, parse_mode="HTML")
         return ASK_CUSTOMS
 
@@ -1136,12 +1473,8 @@ async def receive_confirm(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
 
     await query.edit_message_text("⏳ Записываем в таблицу…")
 
-    direction = ctx.user_data.get("direction", "minsk")
-    _writers  = {"kult40": append_kult40_row, "msk": append_msk_row}
-    writer    = _writers.get(direction, append_car_row)
-
     try:
-        car_num, sheet_row = writer(ctx.user_data)
+        car_num, sheet_row = await asyncio.to_thread(append_quote_row, ctx.user_data)
     except Exception as e:
         await query.edit_message_text(f"❌ Ошибка записи в таблицу:\n{e}")
         return WAIT_URL
@@ -1162,7 +1495,7 @@ async def receive_confirm(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int
 
     await query.edit_message_text(
         f"✅ <b>Записано #{car_num}</b>\n"
-        f"🚗 {d.get('car_name')}\n"
+        f"🚗 {escape(d.get('car_name', ''))}\n"
         f"👤 {d.get('counterparty')}",
         parse_mode="HTML",
     )
@@ -1181,7 +1514,7 @@ async def show_history(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     items = get_history_for_user(user.id)
 
     if not items:
-        text = "📋 <b>История пуста</b>\n\nОтправьте ссылку mobile.de для нового расчёта."
+        text = "📋 <b>История пуста</b>\n\nОтправьте ссылку на объявление для нового расчёта."
         kb   = None
     else:
         text = f"📋 <b>История запросов</b> (последние {len(items)}):"
@@ -1246,6 +1579,8 @@ async def history_edit_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> i
             return HISTORY_LIST
         data    = json.loads(record["data_json"])
         car_num = record.get("car_num", 0)
+        if data.get("source") in _LOCAL_QUOTE_SOURCES:
+            return await _offer_photo_choice(query.message.chat_id, update.effective_user.id, car_num, data, ctx)
         kp_chat = query.message.chat_id
         _, kp_result = await _send_kp_with_status(query, kp_chat, car_num, data, ctx.bot)
         if kp_result:
@@ -1415,7 +1750,7 @@ async def pending_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     ctx.user_data["_pending_id"] = pid
 
     await query.edit_message_text(
-        f"🚗 <b>{record['car_label']}</b>\n\nВведите <b>таможню РБ</b> в EUR:",
+        f"🚗 <b>{record['car_label']}</b>\n\nВведите <b>сумму таможни</b> в EUR:",
         parse_mode="HTML",
     )
     return PENDING_CUSTOMS
@@ -1444,7 +1779,7 @@ async def pending_util(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     ctx.user_data["util_rub"] = util
 
     try:
-        car_num, sheet_row = append_car_row(ctx.user_data)
+        car_num, sheet_row = await asyncio.to_thread(append_quote_row, ctx.user_data)
         pid = ctx.user_data.pop("_pending_id", None)
         if pid:
             complete_pending(pid)
@@ -1466,7 +1801,7 @@ async def pending_util(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     )
 
     await update.message.reply_text(
-        f"✅ <b>Записано #{car_num}</b>\n🚗 {d.get('car_name')}",
+        f"✅ <b>Записано #{car_num}</b>\n🚗 {escape(d.get('car_name', ''))}",
         parse_mode="HTML",
     )
 
@@ -2150,6 +2485,8 @@ def build_application(token: str):
             CommandHandler("settings", cmd_settings),
             CommandHandler("rates",    cmd_rates),
             CommandHandler("app",      cmd_app),
+            CommandHandler("manual",   cmd_manual),
+            MessageHandler(filters.Regex(rf"^{re.escape(_BTN_MANUAL)}$"), cmd_manual),
             # Кнопки нижней клавиатуры
             MessageHandler(filters.Regex(rf"^{re.escape(_BTN_HISTORY)}$"),  show_history),
             MessageHandler(filters.Regex(rf"^{re.escape(_BTN_PENDING)}$"),  cmd_pending),
@@ -2165,10 +2502,25 @@ def build_application(token: str):
             CallbackQueryHandler(pending_pick,       pattern=r"^pending_pick:"),
             CallbackQueryHandler(photo_choice_auto,  pattern=r"^autokp:"),
             CallbackQueryHandler(photo_choice_skip,  pattern=r"^nokp:"),
+            CallbackQueryHandler(pdf_photo_button, pattern=r"^pdfkp:[a-f0-9]{12}:(?:\d+|send|text|skip|upload)$"),
+            MessageHandler(_pdf_filter, receive_pdf),
             MessageHandler(_link_filter, receive_url),
         ],
         states={
+            BISHKEK_RF_FORM: [
+                CallbackQueryHandler(go_back, pattern=r"^back:"),
+                MessageHandler(_text, receive_bishkek_rf),
+            ],
+            MANUAL_INPUT: [
+                MessageHandler(filters.PHOTO | filters.Document.IMAGE, receive_manual_photo),
+                MessageHandler(_text, receive_manual_text),
+            ],
+            MANUAL_PRICE: [
+                MessageHandler(filters.PHOTO | filters.Document.IMAGE, receive_manual_photo),
+                MessageHandler(_text, receive_manual_price),
+            ],
             WAIT_URL: [
+                MessageHandler(filters.PHOTO | filters.Document.IMAGE, start_manual_photo),
                 MessageHandler(_text, receive_url),
             ],
             RATES_AWAIT_EUR: [
@@ -2270,6 +2622,7 @@ def build_application(token: str):
                 MessageHandler(_text, history_edit_value),
             ],
             PHOTO_CHOICE: [
+                MessageHandler(filters.PHOTO | filters.Document.IMAGE, receive_pdf_photo),
                 CallbackQueryHandler(photo_choice_auto, pattern=r"^autokp:"),
                 CallbackQueryHandler(photo_choice_skip, pattern=r"^nokp:"),
             ],
@@ -2313,6 +2666,7 @@ def build_application(token: str):
     # Утренний запрос курса — 8:00 по Москве
     if app.job_queue:
         app.job_queue.run_daily(job_ask_rates, time=RATES_ASK_TIME, name="ask_rates")
+        app.job_queue.run_daily(_job_akcenta_rates, time=time(hour=12, tzinfo=MSK), name="akcenta_rates")
         # Зависший Chrome от парсера держит память — подчищаем раз в 10 минут
         app.job_queue.run_repeating(_job_kill_stale_chrome, interval=600, first=30,
                                     name="kill_stale_chrome")

@@ -391,11 +391,11 @@ async def finish(message: Message, ctx: ContextTypes.DEFAULT_TYPE, user_id: int,
     job_id = create_job(user_id, message.chat_id, snapshot["token"],
                         ctx.user_data.get("formats") or ["pdf"], markup, layout,
                         with_logo=not ctx.user_data.get("no_logo"))
-    base = int(snapshot["price_rub"])
-    price = presentation.rub(base + markup)
+    base = presentation.Deck(snapshot).price_text
+    price = presentation.Deck(snapshot, markup).price_text
     # Контрагенту показываем расчёт — клиенту в файле уйдёт только итоговая цена
-    breakdown = (f"Цена в КП: {_fmt_rub(base)}\n"
-                 f"Наценка: {_fmt_rub(markup)}\n") if markup else f"Цена в КП: {_fmt_rub(base)}\n"
+    breakdown = (f"Цена в КП: {base}\n"
+                 f"Наценка: {_fmt_rub(markup)}\n") if markup else f"Цена в КП: {base}\n"
     ctx.user_data.clear()
 
     rows = []

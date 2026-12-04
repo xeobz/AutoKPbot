@@ -216,7 +216,7 @@ def _slot_in(name: str, layout: dict, src, box: tuple, dark: bool = False) -> st
 
 
 def pdf_html(deck, layout: dict, src, theme: str, only_cover: bool = False) -> str:
-    from presentation import E, key_options, rub
+    from presentation import E, key_options
     t, s = THEMES[theme], SCALES[THEMES[theme]["scale"]]
     dark = not t["light"]
     pages = []
@@ -235,9 +235,9 @@ def pdf_html(deck, layout: dict, src, theme: str, only_cover: bool = False) -> s
         f'<div class="c1-model" data-fit="30">{E(deck.model or deck.make)}</div>'
         f'{f"<div class=c1-sub>{E(sub)}</div>" if sub else ""}'
         f'<div class="c1-rule"></div>'
-        f'<div class="c1-plabel">Цена под ключ</div>'
-        f'<div class="c1-price">{rub(deck.price)}</div>'
-        f'<div class="c1-note">в Москве · таможня и утильсбор включены</div></div>'
+        f'<div class="c1-plabel">{E(deck.price_label)}</div>'
+        f'<div class="c1-price">{E(deck.price_text)}</div>'
+        f'<div class="c1-note">{E(deck.price_note)}</div></div>'
         f'{_slot_in("cover", layout, src, (396, 58, 580, 500))}'
         f'{f"<div class=c1-specs>{specs}</div>" if specs else ""}</section>')
 
@@ -296,8 +296,8 @@ def pdf_html(deck, layout: dict, src, theme: str, only_cover: bool = False) -> s
                     f'<div class="p4-head">{E(head)}</div><div class="p4-top"></div>'
                     f'<div class="p4-cols"><ul class="p4-col"></ul><ul class="p4-col"></ul><ul class="p4-col"></ul></div>'
                     f'<div class="p4-bot"></div></section></template>'
-                    f'<div id="ed-price" hidden><div class="p4-price"><span class="v">{rub(deck.price)}</span>'
-                    f'<span class="n">под ключ в Москве · таможня и утильсбор включены</span></div></div>'
+                    f'<div id="ed-price" hidden><div class="p4-price"><span class="v">{E(deck.price_text)}</span>'
+                    f'<span class="n">{E(deck.price_note)}</span></div></div>'
                     f'<script>window.ED_OPTIONS={json.dumps(deck.options, ensure_ascii=False).replace("</", "<\\/")};</script>')
 
     return (f'<!doctype html><html lang="ru"><head><meta charset="utf-8">{_fonts(deck)}'
@@ -406,7 +406,7 @@ body{font-family:'DejaVu Sans',Arial,sans-serif;line-height:1.164}
 
 
 def story_html(deck, layout: dict, src, theme: str) -> str:
-    from presentation import E, _slot, key_options, rub
+    from presentation import E, _slot, key_options
     t, s = THEMES[theme], SCALES[THEMES[theme]["scale"]]
     dark = not t["light"]
 
@@ -440,8 +440,8 @@ def story_html(deck, layout: dict, src, theme: str) -> str:
             f'{photos}'
             f'{f"<div class=st-specs>{specs}</div>" if specs else ""}'
             f'{f"<div class=st-keys>{keys}</div>" if keys else ""}'
-            f'<div class="st-price"><div class="st-rule"></div><div class="st-plabel" style="margin-top:26px">Цена под ключ</div>'
-            f'<div class="st-pval">{rub(deck.price)}</div>'
-            f'<div class="st-note">в Москве · таможня и утильсбор включены</div></div>'
+            f'<div class="st-price"><div class="st-rule"></div><div class="st-plabel" style="margin-top:26px">{E(deck.price_label)}</div>'
+            f'<div class="st-pval">{E(deck.price_text)}</div>'
+            f'<div class="st-note">{E(deck.price_note)}</div></div>'
             f'</div><script>{FIT_JS}(async function(){{try{{await document.fonts.ready}}catch(e){{}}'
             f"fitText(document);document.body.dataset.ready='1'}})();</script></body></html>")

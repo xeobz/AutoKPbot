@@ -46,6 +46,8 @@ PRICE_FOOTERS = {
     "minsk":  "под ключ в МСК (включая таможню РБ и комм. утиль)",
     "kult40": "под ключ в МСК (включая прямую таможню и льготный утиль)",
     "msk":    "под ключ в МСК (включая прямую таможню и льготный утиль)",
+    "bishkek": "под ключ в РФ через Бишкек",
+    "bishkek_rf": "Бишкек — РФ",
 }
 # Льготный утиль положен не всякой машине. Если менеджер назначил свою сумму,
 # обещать клиенту льготу в подписи нельзя
@@ -126,6 +128,8 @@ def _strip_option_codes(text: str) -> str:
 
 
 def drive_of(d: dict) -> str:
+    if d.get("drive"):
+        return d["drive"]
     """«4MATIC» / «полный» / «» — если в объявлении про привод ничего нет."""
     title = d.get("title") or ""
     # Название — самый надёжный источник: там имя комплектации от завода
@@ -348,6 +352,12 @@ def build_kp_parts(
     direction = d.get("direction", "minsk")
     title = html.escape(clean_title(car_title(d)))
     footer = PRICE_FOOTERS.get(direction, PRICE_FOOTERS["minsk"])
+    from calc import CITY_DESTINATIONS, total_label
+
+    price = fmt_price_rub(total_rub)
+    if direction in CITY_DESTINATIONS:
+        footer = CITY_DESTINATIONS[direction]
+        price = total_label(d)
     if direction in ("kult40", "msk") and not util_reduced:
         footer = FULL_UTIL_FOOTER
 
@@ -359,7 +369,7 @@ def build_kp_parts(
         lot = f'<a href="{html.escape(lot_url, quote=True)}">{lot}</a>'
     car_line = (f"{_emoji_tag(lot_emoji_id, lot_emoji_fallback)} {lot} | "
                 f"<b>{title}</b> {_emoji_tag(brand_emoji_id, brand_emoji_fallback)}")
-    price_line = f"<b>{_emoji_tag(price_emoji_id, '💸')}{fmt_price_rub(total_rub)}</b>"
+    price_line = f"<b>{_emoji_tag(price_emoji_id, '💸')}{price}</b>"
 
     top = [car_line]
     specs = build_spec_lines(d, country, delivery)

@@ -133,9 +133,10 @@ function detailScreen() {
   if ((data.direction === 'kult40' || data.direction === 'msk') && !dirKeys.includes('util_rub')) {
     dirKeys.push('util_rub');
   }
-  // Курс правится у любого направления: он меняется по нескольку раз в день
-  if (!dirKeys.includes('rate_eur_usdt')) dirKeys.push('rate_eur_usdt');
-  if (!dirKeys.includes('rate_usdt_rub')) dirKeys.push('rate_usdt_rub');
+  const rf = data.direction === 'bishkek_rf';
+  if (!rf && data.direction !== 'minsk_city' && data.direction !== 'bishkek_city') {
+    dirKeys.push('rate_eur_usdt', 'rate_usdt_rub');
+  }
   const bb = normBuyback(st.edits.buyback !== undefined ? st.edits.buyback : data.buyback);
 
   const val = (key, fallback) => (st.edits[key] !== undefined ? st.edits[key] : (fallback ?? ''));
@@ -154,7 +155,7 @@ function detailScreen() {
       : h('div', { class: 'hint', text: 'Строк расчёта нет' }),
     h('div', { class: 'total' },
       h('span', { class: 'total-label', text: 'Итого' }),
-      h('span', { class: 'total-value', text: fmtRub(d.total_rub) })),
+      h('span', { class: 'total-value', text: d.total_label ?? fmtRub(d.total_rub) })),
   );
 
   const editCard = h('section', { class: 'card card-pad' },
@@ -166,7 +167,7 @@ function detailScreen() {
         'data-focus-key': 'h-counterparty',
         oninput: (e) => setEdit('counterparty', e.target.value),
       })),
-    h('div', { class: 'field' },
+    rf ? null : h('div', { class: 'field' },
       h('span', { class: 'field-label', text: 'Выкуп' }),
       h('div', { class: 'row' },
         h('button', {

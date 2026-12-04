@@ -7,14 +7,26 @@
   kult40 — лист B2B (ЕС/Культ40): брокер + эвакуатор + таможня ТКС + льготный утиль.
   msk    — лист B2B (ЕС-МСК):     то же, но без эвакуатора.
 """
+from math import isfinite
 from storage import get_float, get_tariffs
 
-DIRECTIONS = ("minsk", "kult40", "msk")
+DIRECTIONS = ("minsk", "kult40", "msk", "bishkek", "bishkek_rf", "minsk_city", "bishkek_city")
+CITY_DESTINATIONS = {"minsk_city": "до Минска", "bishkek_city": "до Бишкека"}
+RF_COLUMNS = (
+    ("seller", "Продавец"), ("price_usd", "Цена, $"), ("buyback", "Выкуп"),
+    ("commission", "Комиссия продавца"), ("cashout", "Обналичка"),
+    ("logistics", "Логистика"), ("rate", "Курс $, ₽"),
+    ("broker", "Брокер"), ("util", "Утиль"), ("total", "Итого, ₽"),
+)
 
 DIRECTION_LABELS = {
     "minsk":  "🏙 ЕС/Минск",
     "kult40": "🏭 ЕС/Культ40",
     "msk":    "🌆 ЕС-МСК",
+    "bishkek": "🇰🇬 ЕС/Бишкек",
+    "bishkek_rf": "🇷🇺 Бишкек–РФ",
+    "minsk_city": "🇧🇾 До Минска",
+    "bishkek_city": "🇰🇬 До Бишкека",
 }
 
 # Какие поля менеджер вводит руками для каждого направления
@@ -22,6 +34,10 @@ DIRECTION_FIELDS = {
     "minsk":  ["customs_eur", "util_rub"],
     "kult40": ["evacuator_rub", "customs_tks_rub"],
     "msk":    ["customs_tks_rub"],
+    "bishkek": ["customs_eur", "util_rub"],
+    "bishkek_rf": [],
+    "minsk_city": [],
+    "bishkek_city": [],
 }
 
 FIELD_LABELS = {
@@ -108,11 +124,7 @@ def util_is_reduced(d: dict, tf: dict | None = None) -> bool:
 
 def default_logistics(direction: str, tf: dict | None = None) -> float:
     tf = tf or get_tariffs()
-    return {
-        "minsk":  tf["logistics_minsk"],
-        "kult40": tf["logistics_kult40"],
-        "msk":    tf["logistics_msk"],
-    }.get(direction, tf["logistics_minsk"])
+    return tf.get(f"logistics_{direction}", tf["logistics_minsk"])
 
 
 def vat_percent(vat: float) -> str:
@@ -191,7 +203,7 @@ def calc_minsk(d: dict) -> dict:
     vat = d.get("vat", 1.19)
     h   = g / vat
     k   = d.get("buyback_val", 0) or 0
-    j   = float(d.get("logistics") or tf["logistics_minsk"])
+    j   = float(d.get("logistics") or default_logistics(d.get("direction", "minsk"), tf))
     l_  = h * tf["invoice_pct"] / 100 + tf["invoice_fix"]
     m   = h + j + k + l_ + tf["extra_fix"]
     # rate_n / rate_p / r_value — ключи старых записей в истории
@@ -237,6 +249,8 @@ def calc_v2(d: dict) -> dict:
 
 def calc(d: dict) -> dict:
     """Расчёт по направлению из данных."""
+    if d.get("direction") == "bishkek_rf":
+        return {"v": d["bishkek_rf"]["total"]}
     if d.get("direction") in ("kult40", "msk"):
         return calc_v2(d)
     return calc_minsk(d)
@@ -245,6 +259,35 @@ def calc(d: dict) -> dict:
 def total_rub(d: dict) -> float:
     """Итоговая цена под ключ."""
     return calc(d)["v"]
+
+
+def total_label(d: dict) -> str:
+    if d.get("direction") in CITY_DESTINATIONS:
+        return fmt_quote_eur(calc_minsk(d)["m"])
+    return fmt_rub(total_rub(d))
+
+
+def fmt_quote_eur(amount: float) -> str:
+    return f"{amount:,.2f} €".replace(",", " ").replace(".", ",")
+
+
+def parse_bishkek_rf(text: str) -> dict:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) != len(RF_COLUMNS):
+        raise ValueError(f"Введите {len(RF_COLUMNS)} значений по порядку, каждое с новой строки.")
+    if len(lines[0]) > 150:
+        raise ValueError("Имя продавца должно быть не длиннее 150 символов.")
+    values = {"seller": lines[0]}
+    for (key, label), line in zip(RF_COLUMNS[1:], lines[1:]):
+        try:
+            number = float("".join(line.split()).replace(",", "."))
+        except ValueError:
+            number = -1
+        minimum = 0 if key not in {"price_usd", "rate", "total"} else 0.01
+        if not isfinite(number) or number < minimum:
+            raise ValueError(f"Проверьте значение «{label}».")
+        values[key] = number
+    return values
 
 
 # ── Строки карточки (одинаковые в боте и в вебе) ─────────────────────────────
@@ -266,6 +309,10 @@ def _row(label: str, value: str, role: str = "detail", group: str = "") -> dict:
 def card_rows(d: dict) -> list[dict]:
     """Расчёт построчно — одинаковый в боте и в вебе."""
     direction = d.get("direction", "minsk")
+    if direction == "bishkek_rf":
+        data = d["bishkek_rf"]
+        rows = [_row(label, str(data[key])) for key, label in RF_COLUMNS[:-1]]
+        return [*rows, _row("✅ Итого (N)", fmt_rub(data["total"]), role="total")]
     pct = buyback_label(d)
 
     tf = tariffs_for(d)
@@ -309,13 +356,18 @@ def card_rows(d: dict) -> list[dict]:
         return rows
 
     c = calc_minsk(d)
-    return [
+    euro_rows = [
         _row("💶 БРУТТО (G)",        fmt_eur(c["g"]),   group="Стоимость в евро"),
         _row(f"📊 НДС {vat_percent(c['vat'])} → НЕТТО", fmt_eur(c["h"])),
         _row(f"🏦 Выкуп {pct} (K)",  fmt_eur(c["k"]),   role="key"),
         _row("📦 Логистика (J)",     fmt_eur(c["j"])),
         _row("📄 Инвойс (L)",        fmt_eur(c["l"])),
         _row("🚘 Осмотр",            fmt_eur(tf["extra_fix"])),
+    ]
+    if direction in CITY_DESTINATIONS:
+        return [*euro_rows, _row(f"✅ Итого {CITY_DESTINATIONS[direction]} (M)", total_label(d), role="total")]
+    return [
+        *euro_rows,
         _row("💰 Итого EUR (M)",     fmt_eur(c["m"]),   role="sum"),
         _SEP,
         _row("📈 Курс EUR→USDT (N)", f"{c['n']}",       group="Перевод в рубли"),

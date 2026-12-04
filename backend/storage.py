@@ -26,6 +26,9 @@ _DEFAULTS = {
     "rates_set_by":     "",        # кто задал курс дня
     # ── Тарифы ────────────────────────────────────────────────────────────────
     "logistics_minsk":  "5900",    # € логистика ЕС/Минск
+    "logistics_bishkek": "7800",
+    "logistics_minsk_city": "5800",
+    "logistics_bishkek_city": "6800",
     "logistics_kult40": "4900",    # € логистика ЕС/Культ40
     "logistics_msk":    "2750",    # € СВХ МСК
     "broker_rub":       "120000",  # ₽ брокер (Культ40 и СВХ МСК)
@@ -44,6 +47,7 @@ _DEFAULTS = {
     # Срок доставки: у ЕС-МСК он свой, там машина едет напрямую на СВХ
     "kp_delivery":     "до 45 дней",
     "kp_delivery_msk": "до 30 дней",
+    "kp_delivery_bishkek": "до 55 дней",
     "kp_exclude": "ABS, ESP, ISOFIX, иммобилайзер, гарантия, центральный замок, "
                   "бортовой компьютер, подушки безопасности, подушка безопасности, "
                   "усилитель руля, противобуксовочная",
@@ -77,6 +81,9 @@ EDITABLE_SETTINGS = {
     "rate_eur_usdt":    ("Курс EUR→USDT",              "",   "rates"),
     "rate_usdt_rub":    ("Курс USDT→₽",                "",   "rates"),
     "logistics_minsk":  ("Логистика ЕС/Минск",         "€",  "tariffs"),
+    "logistics_bishkek": ("Логистика ЕС/Бишкек",       "€",  "tariffs"),
+    "logistics_minsk_city": ("Логистика до Минска",    "€",  "tariffs"),
+    "logistics_bishkek_city": ("Логистика до Бишкека", "€",  "tariffs"),
     "logistics_kult40": ("Логистика ЕС/Культ40",       "€",  "tariffs"),
     "logistics_msk":    ("СВХ МСК",                    "€",  "tariffs"),
     "broker_rub":       ("Брокер (Культ40 и СВХ МСК)", "₽",  "tariffs"),
@@ -92,6 +99,7 @@ EDITABLE_SETTINGS = {
     "kp_country":       ("Страна (в форме «из …»)",      "",   "kp", "text"),
     "kp_delivery":      ("Срок доставки (Минск/Культ40)", "",  "kp", "text"),
     "kp_delivery_msk":  ("Срок доставки (ЕС-МСК)",       "",   "kp", "text"),
+    "kp_delivery_bishkek": ("Срок доставки (ЕС/Бишкек)", "",  "kp", "text"),
     "img_count":        ("Сколько фото в КП",          "шт", "photo"),
     "img_step":         ("Шаг выборки фото",           "",   "photo"),
     "img_offset":       ("Пропустить первых фото",     "шт", "photo"),
@@ -398,6 +406,9 @@ def get_exclude_words() -> list[str]:
 def get_tariffs() -> dict:
     return {
         "logistics_minsk":  get_float("logistics_minsk"),
+        "logistics_bishkek": get_float("logistics_bishkek"),
+        "logistics_minsk_city": get_float("logistics_minsk_city"),
+        "logistics_bishkek_city": get_float("logistics_bishkek_city"),
         "logistics_kult40": get_float("logistics_kult40"),
         "logistics_msk":    get_float("logistics_msk"),
         "broker_rub":       get_float("broker_rub"),

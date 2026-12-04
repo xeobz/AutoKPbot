@@ -14,6 +14,10 @@ export const DIRECTIONS = [
   { key: 'minsk', label: 'ЕС/Минск', sub: 'таможня РБ' },
   { key: 'kult40', label: 'ЕС/Культ40', sub: 'прямая таможня' },
   { key: 'msk', label: 'ЕС-МСК', sub: 'СВХ Москва' },
+  { key: 'bishkek', label: 'ЕС/Бишкек', sub: 'под ключ в РФ' },
+  { key: 'bishkek_rf', label: 'Бишкек–РФ', sub: 'цена в долларах' },
+  { key: 'minsk_city', label: 'До Минска', sub: 'цена в евро' },
+  { key: 'bishkek_city', label: 'До Бишкека', sub: 'цена в евро' },
 ];
 
 // Флаг здесь — настоящий признак страны, но дублируем его названием
@@ -28,7 +32,7 @@ const VATS = [
 const vatLabel = (v) => `${Number(((Number(v) - 1) * 100).toFixed(2))}%`;
 
 export const FIELD_LABELS = {
-  customs_eur: 'Таможня РБ, €',
+  customs_eur: 'Таможня, €',
   util_rub: 'Утиль, ₽',
   customs_tks_rub: 'Таможня ТКС, ₽',
   evacuator_rub: 'Эвакуатор СПБ-МСК, ₽',
@@ -41,6 +45,9 @@ export const DIR_FIELDS = {
   minsk: ['customs_eur', 'util_rub'],
   kult40: ['evacuator_rub', 'customs_tks_rub'],
   msk: ['customs_tks_rub'],
+  bishkek: ['customs_eur', 'util_rub'],
+  minsk_city: [],
+  bishkek_city: [],
 };
 
 export const dirLabel = (key) => (DIRECTIONS.find((d) => d.key === key) || {}).label || key || '—';
@@ -67,6 +74,7 @@ function freshState() {
     parsing: false, parseError: '', progressIdx: 0,
     draftId: null, car: null,
     direction: null,
+    bishkekRfText: '',
     rateMarkup: null,       // наценка к курсу дня, спрашиваем как в боте
     counterparty: '', counterpartyDone: false,
     vat: null,
@@ -111,12 +119,13 @@ function build() {
 
   const parts = [stepLink()];
   if (st.car) parts.push(carCard(), stepDirection());
-  if (st.direction) parts.push(stepRate());
-  if (st.rateMarkup) parts.push(stepCounterparty());
-  if (st.counterpartyDone) parts.push(stepVat());
-  if (st.vat) parts.push(stepBuyback());
-  if (st.buybackChosen) {
-    if (fieldList().length) parts.push(stepFields());
+  const rf = st.direction === 'bishkek_rf';
+  if (st.direction && !rf) parts.push(stepRate());
+  if (st.rateMarkup || rf) parts.push(stepCounterparty());
+  if (st.counterpartyDone) parts.push(rf ? stepBishkekRf() : stepVat());
+  if (st.vat && !rf) parts.push(stepBuyback());
+  if (rf ? st.calc : st.buybackChosen) {
+    if (!rf && fieldList().length) parts.push(stepFields());
     if (asksUtil()) parts.push(stepUtil());
     parts.push(calcBlock());
     if (st.withKp) {
@@ -183,7 +192,7 @@ function stepLink() {
       return h('div', {},
         h('div', { class: 'field' },
           input,
-          h('div', { class: 'hint small mt8', text: 'Подходят mobile.de и autoscout24 — ссылка любого вида, целиком.' }),
+          h('div', { class: 'hint small mt8', text: 'Подходят mobile.de, AutoScout24, BMW Stock Locator, Porsche Finder и Mercedes-Benz Store.' }),
         ),
         st.parseError ? h('div', { class: 'mb8' }, errBox(st.parseError)) : null,
         h('button', { class: 'btn btn-wide', type: 'button', text: 'Загрузить', onclick: doParse }),
@@ -261,7 +270,14 @@ function stepDirection() {
         onclick: () => {
           haptic.select();
           st.direction = d.key;
-          st.open = 'rate';
+          st.open = d.key === 'bishkek_rf' ? 'counterparty' : 'rate';
+          st.calc = null;
+          st.preview = null;
+          st.calcError = '';
+          st.calcLoading = false;
+          st.previewLoading = false;
+          ++calcSeq;
+          ++previewSeq;
           // У направлений разные расходы: выбранный утиль к новому не относится
           st.utilChosen = false;
           st.utilCustomOpen = false;
@@ -325,7 +341,7 @@ function stepCounterparty() {
   const submit = () => {
     if (!st.counterparty.trim()) { toast('Впишите контрагента', 'error'); return; }
     st.counterpartyDone = true;
-    st.open = 'vat';
+    st.open = st.direction === 'bishkek_rf' ? 'bishkekRF' : 'vat';
     render();
   };
   return step({
@@ -341,6 +357,32 @@ function stepCounterparty() {
         }),
         h('div', { class: 'hint small mt8', text: 'Ваше имя добавится к контрагенту автоматически.' })),
       h('button', { class: 'btn btn-wide', type: 'button', text: 'Дальше', onclick: submit }),
+    ),
+  });
+}
+
+function stepBishkekRf() {
+  return step({
+    key: 'bishkekRF', num: 5, title: 'Данные для Бишкек–РФ', done: !!st.calc,
+    body: () => h('div', { class: 'field' },
+      h('label', { for: 'bishkek-rf-values', text: 'Одно значение на строку. Для отсутствующих расходов укажите 0.' }),
+      h('textarea', {
+        id: 'bishkek-rf-values', class: 'input', rows: 10,
+        placeholder: 'Продавец\nЦена, $\nВыкуп\nКомиссия продавца\nОбналичка\nЛогистика\nКурс $, ₽\nБрокер\nУтиль\nИтого, ₽',
+        value: st.bishkekRfText,
+        oninput: (event) => {
+          st.bishkekRfText = event.target.value;
+          st.calc = null;
+          st.preview = null;
+          st.calcLoading = false;
+          st.previewLoading = false;
+          ++calcSeq;
+          ++previewSeq;
+          syncMainButton();
+        },
+      }),
+      st.calcError ? errBox(st.calcError) : null,
+      h('button', { class: 'btn btn-wide', type: 'button', text: 'Проверить данные', onclick: recalcNow }),
     ),
   });
 }
@@ -657,7 +699,7 @@ function calcBlock() {
     ));
     body.push(h('div', { class: 'total' },
       h('span', { class: 'total-label', text: 'Под ключ' }),
-      h('span', { class: 'total-value', text: fmtRub(st.calc.total_rub) })));
+      h('span', { class: 'total-value', text: st.calc.total_label ?? fmtRub(st.calc.total_rub) })));
     if (st.calcError) body.push(h('div', { class: 'mt8' }, errBox(st.calcError)));
   }
 
@@ -677,14 +719,16 @@ function confirmBlock() {
     ['Авто', c.title || '—'],
     ['Направление', dirLabel(st.direction)],
     ['Контрагент', st.counterparty.trim()],
-    ['Курс USDT→₽', rateSummary() || '—'],
-    ['Выкуп', buybackSummary() || '—'],
+    ...(st.direction === 'bishkek_rf' ? [] : [
+      ['Курс USDT→₽', rateSummary() || '—'],
+      ['Выкуп', buybackSummary() || '—'],
+    ]),
     // Сумма утиля отличается в сотни раз — её видно перед необратимой отправкой
     ...(asksUtil() ? [['Утиль', st.utilChosen
       ? `${fmtRub(toNum(st.fields.util_rub))}${Number(toNum(st.fields.util_rub)) === reducedUtil() ? ' · льготный' : ''}`
       : '—']] : []),
     ...(st.withKp ? [['Фото', `${st.photos.length} шт.`]] : []),
-    ['Под ключ', st.calc ? fmtRub(st.calc.total_rub) : '—'],
+    ['Итого', st.calc ? st.calc.total_label ?? fmtRub(st.calc.total_rub) : '—'],
   ];
   return h('section', { class: 'card card-pad' },
     h('h2', { class: 'card-title', text: st.withKp ? 'Проверьте перед отправкой' : 'Проверьте перед записью' }),
@@ -785,13 +829,14 @@ function calcBody() {
     util_rub: toNum(st.fields.util_rub),
     customs_tks_rub: toNum(st.fields.customs_tks_rub),
     evacuator_rub: toNum(st.fields.evacuator_rub),
+    bishkek_rf_text: st.bishkekRfText,
   };
 }
 
 const scheduleRecalc = debounce(() => recalcNow(), 400);
 
 async function recalcNow() {
-  if (!st.draftId || !st.direction || !st.vat) return;
+  if (!st.draftId || !st.direction || (st.direction === 'bishkek_rf' ? !st.bishkekRfText.trim() : !st.vat)) return;
   const seq = ++calcSeq;
   st.calcLoading = true;
   render();
@@ -816,7 +861,8 @@ const schedulePreview = debounce(() => loadPreview(), 400);
 
 async function loadPreview() {
   if (!st.withKp) return;
-  if (!st.draftId || !st.direction || !st.vat || !st.photos.length) return;
+  if (!st.draftId || !st.direction || !st.photos.length ||
+      (st.direction === 'bishkek_rf' ? !st.calc : !st.vat)) return;
   const seq = ++previewSeq;
   st.previewLoading = true;
   render();
@@ -838,6 +884,7 @@ async function loadPreview() {
 function isReady() {
   // Фото нужны только когда готовим КП
   const photosOk = !st.withKp || st.photos.length > 0;
+  if (st.direction === 'bishkek_rf') return !!(st.draftId && st.counterparty.trim() && st.calc && photosOk);
   // Утиль не подставляем молча: льготный положен не всякой машине
   const utilOk = !asksUtil() || st.utilChosen;
   return !!(st.draftId && st.direction && st.rateMarkup && st.vat
