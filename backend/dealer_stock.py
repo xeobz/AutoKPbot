@@ -17,7 +17,7 @@ from akcenta import price_in_eur
 
 
 BMW_URL = re.compile(
-    r"https?://(?:www\.)?bmw\.(?:sk/sk-sk|cz/cs-cz|hu/hu-hu)/sl/stocklocator/"
+    r"https?://(?:www\.)?bmw\.(?:(?:sk/sk-sk|cz/cs-cz|hu/hu-hu)/sl/stocklocator|de/de-de/sl/neuwagensuche)/"
     r"details?/(?P<id>[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?=$|[/?#\s<>\])])",
     re.I,
 )
@@ -26,12 +26,10 @@ PORSCHE_URL = re.compile(
     r"[a-z0-9]+(?:-[a-z0-9]+)*-(?P<id>[a-z0-9]{6})(?=$|[/?#\s<>\])])",
     re.I,
 )
-MARKETS = {"cz": ("CZK", "Чехии"), "sk": ("EUR", "Словакии"), "hu": ("HUF", "Венгрии")}
-BMW_CZ_CONFIG = "https://www.bmw.cz/cs-cz/sl/stocklocator/_jcr_content/stocklocator.config.json"
-BMW_CZ_SEARCH = (
-    "https://vehicle-selection.prod.stolo.eu-central-1.aws.bmw.cloud"
-    "/vehiclesearch/search/cs-cz/stocklocator"
-)
+MARKETS = {"cz": ("CZK", "Чехии"), "sk": ("EUR", "Словакии"), "hu": ("HUF", "Венгрии"),
+           "de": ("EUR", "Германии")}
+BMW_SEARCH_MARKETS = {"cz": ("stocklocator", "cs_CZ"), "de": ("neuwagensuche", "de_DE")}
+BMW_SEARCH_BASE = "https://vehicle-selection.prod.stolo.eu-central-1.aws.bmw.cloud"
 _FUEL = {
     "DIESEL": "Дизель", "GASOLINE": "Бензин", "PETROL": "Бензин",
     "ELECTRIC": "Электро", "BEV": "Электро", "HYBRID": "Гибрид", "PHEV": "Гибрид",
@@ -78,10 +76,12 @@ def _drive(value: str) -> str:
     value = value.lower()
     if "xdrive" in value:
         return "xDrive"
-    if any(word in value for word in ("all_wheel", "allwheel", "4wd", "všetkých", "všech", "összker", "4x4")):
+    if value == "all" or any(word in value for word in ("all_wheel", "allwheel", "4wd", "všetkých", "všech", "összker", "4x4")):
         return "полный"
-    if any(word in value for word in ("rear_wheel", "rearwheel", "zadních", "zadných", "hátsó")):
+    if value == "rear" or any(word in value for word in ("rear_wheel", "rearwheel", "zadních", "zadných", "hátsó")):
         return "задний"
+    if value == "front":
+        return "передний"
     return ""
 
 
@@ -158,11 +158,11 @@ def parse_bmw_html(html: str, listing_id: str) -> dict:
     )
 
 
-def parse_bmw_cz(payload: dict, listing_id: str) -> dict:
+def parse_bmw_search(payload: dict, listing_id: str, language: str) -> dict:
     car = next((hit["vehicle"] for hit in payload.get("hits", [])
                 if str(hit.get("vehicle", {}).get("vssId", "")).lower() == listing_id.lower()), None)
     if car is None:
-        raise ValueError("BMW Чехия не вернуло карточку этого автомобиля")
+        raise ValueError("BMW не вернуло карточку этого автомобиля")
     spec = car["vehicleSpecification"]
     model = spec["modelAndOption"]
     tech = spec["technicalAndEmission"]["technicalData"]
@@ -171,7 +171,9 @@ def parse_bmw_cz(payload: dict, listing_id: str) -> dict:
     offers = {entry["offerGrossPrice"] for entry in car.get("offering", {}).get("offerPrices", {}).values()
               if entry.get("offerGrossPrice")}
     if len(offers) > 1:
-        raise ValueError("BMW Чехия вернуло разные цены дилеров. Нужна однозначная цена предложения.")
+        raise ValueError("BMW вернуло разные цены дилеров. Нужна однозначная цена предложения.")
+    if language == "de_DE" and not offers:
+        raise ValueError("BMW не вернуло действующую цену предложения")
     images = car.get("media", {}).get("cosyImages", {})
     image_keys = (
         "exteriorImage-null", "exterior360ViewImage-50", "exterior360ViewImage-130",
@@ -182,18 +184,18 @@ def parse_bmw_cz(payload: dict, listing_id: str) -> dict:
         "BMW", "BMW " + model["model"]["modelName"], next(iter(offers), price.get("grossSalesPrice")),
         price.get("listPriceCurrency"),
         photos=[images.get(key) for key in image_keys],
-        features=[entry.get("name", {}).get("cs_CZ") for entry in equipment.values()
+        features=[entry.get("name", {}).get(language) for entry in equipment.values()
                   if entry.get("displayType") == "IN_MARKET_VISIBLE" and entry.get("type") == "OPTION"],
-        color=next((entry.get("name", {}).get("cs_CZ") for entry in equipment.values()
+        color=next((entry.get("name", {}).get(language) for entry in equipment.values()
                     if entry.get("type") == "COLOR"), ""),
-        interior_color=next((entry.get("name", {}).get("cs_CZ") for entry in equipment.values()
+        interior_color=next((entry.get("name", {}).get(language) for entry in equipment.values()
                              if entry.get("ucpType") == "fabric"), ""),
         year=_year(production.get("productionDate")),
         fuel=_FUEL.get(model.get("baseFuelType"), ""),
         gearbox="Автомат" if model.get("transmission") == "AUTOMATIC" else "",
         engine_l=round(tech["cylinderCapacity"]["l"], 1) if tech.get("cylinderCapacity", {}).get("l") else None,
         power_hp=(tech.get("powerCombined") or tech.get("power") or {}).get("PS"),
-        drive=_drive(model.get("marketingDriveType") or model.get("driveType") or ""),
+        drive=_drive(model.get("marketingDriveType") or "") or _drive(model.get("driveType") or ""),
     )
 
 
@@ -312,17 +314,19 @@ async def scrape_stock(url: str, source: str) -> dict:
     country = locale.rsplit("-", 1)[-1].lower()
     currency, origin = MARKETS[country]
     async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
-        if source == "bmw_stock" and country == "cz":
-            config = await client.get(BMW_CZ_CONFIG)
+        if source == "bmw_stock" and country in BMW_SEARCH_MARKETS:
+            catalogue, language = BMW_SEARCH_MARKETS[country]
+            site = f"https://www.bmw.{country}"
+            config = await client.get(f"{site}/{locale}/sl/{catalogue}/_jcr_content/stocklocator.config.json")
             config.raise_for_status()
             public_key = config.json()["config"]["general"]["dataService"]["apiKey"]
             response = await client.post(
-                BMW_CZ_SEARCH, params={"maxResults": 1},
-                headers={"x-api-key": public_key, "Origin": "https://www.bmw.cz"},
+                f"{BMW_SEARCH_BASE}/vehiclesearch/search/{locale}/{catalogue}", params={"maxResults": 1},
+                headers={"x-api-key": public_key, "Origin": site},
                 json={"searchContext": [{"vssIds": {"value": [match["id"]]}}]},
             )
             response.raise_for_status()
-            data = parse_bmw_cz(response.json(), match["id"])
+            data = parse_bmw_search(response.json(), match["id"], language)
         else:
             response = await client.get(address)
             if source == "porsche_finder" and (
