@@ -67,7 +67,7 @@ from manual_quote import manual_price, normalise_manual_quote, split_manual_inpu
 from scraper import find_listing_url, scrape
 from quote_media import MAX_PHOTOS, photo_path, save_photo
 from quote_pdf import MAX_PDF_BYTES, parse_quote_pdf
-from vin_images import add_pdf_vin_images
+from vin_images import VIN_PATTERN, add_vin_images, extract_vin
 from storage import (
     EDITABLE_SETTINGS as _EDITABLE,
     claim_draft, close_draft, release_draft,
@@ -154,7 +154,8 @@ CONTACT  = "@Aleksandr_Montaro"
     MANUAL_PRICE,
     BISHKEK_RF_FORM,
     PDF_PRICE,
-) = range(35)
+    MANUAL_VIN,
+) = range(36)
 
 # Порядок шагов расчёта — по нему кнопка «Назад» находит предыдущий экран.
 # У каждого направления свой набор вопросов, поэтому цепочки три.
@@ -714,7 +715,7 @@ async def cmd_manual(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     await update.message.reply_text(
         "Загрузите фото автомобиля, можно альбомом. Затем пришлите марку, модель, "
         "характеристики и комплектацию одним сообщением. Цену укажите отдельной строкой, "
-        "например «Цена 55 000 €». Для текстового КП сразу пришлите описание."
+        "например «Цена 55 000 €». Если есть VIN, его можно указать в описании."
     )
     return MANUAL_INPUT
 
@@ -747,16 +748,50 @@ async def start_manual_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> 
     return MANUAL_INPUT
 
 
-async def _finish_manual_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE, notes: str, price: float) -> int:
+async def _manual_quote_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE, notes: str, price: float) -> int:
+    vin = extract_vin(notes)
+    if vin:
+        return await _finish_manual_input(update, ctx, notes, price, vin)
+    ctx.user_data["_manual"].update(notes=notes, price=price)
+    await update.message.reply_text(
+        "Пришлите VIN, если он есть. Для Mercedes без загруженных фото попробую найти заводские рендеры.",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Пропустить VIN", callback_data="manual:skip_vin")]]),
+    )
+    return MANUAL_VIN
+
+
+async def receive_manual_vin(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    draft = ctx.user_data.get("_manual")
+    if not draft:
+        return WAIT_URL
+    if update.callback_query:
+        await update.callback_query.answer()
+        vin = ""
+    else:
+        raw = (update.message.text or "").strip()
+        vin = "" if raw.casefold() in ("пропустить", "нет", "-", "—") else raw.upper()
+        if vin and not VIN_PATTERN.fullmatch(vin):
+            await update.message.reply_text("Введите VIN из 17 символов или нажмите «Пропустить VIN».")
+            return MANUAL_VIN
+    return await _finish_manual_input(update, ctx, draft["notes"], draft["price"], vin)
+
+
+async def _finish_manual_input(
+    update: Update, ctx: ContextTypes.DEFAULT_TYPE, notes: str, price: float, vin: str,
+) -> int:
     async with _pdf_photo_lock:
         draft = ctx.user_data.get("_manual")
         if not draft or draft.get("processing"):
             return None
         draft["processing"] = True
         photos = list(draft["photos"])
-    wait = await update.message.reply_text("⏳ Привожу описание к формату КП…")
+    wait = await update.effective_message.reply_text("⏳ Привожу описание к формату КП…")
     try:
         data = await normalise_manual_quote(notes, price, photos)
+        data["vin"] = vin
+        if vin and not photos:
+            await wait.edit_text("⏳ Проверяю изображения по VIN…")
+            await add_vin_images(data)
     except ValueError as exc:
         await wait.edit_text(str(exc))
         return MANUAL_INPUT
@@ -770,7 +805,7 @@ async def _finish_manual_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE, n
     preview = f"<b>{escape(data['title'])}</b> · {fmt_eur(data['price_eur'])}"
     details = f"\n{specs}" if specs else ""
     await wait.edit_text(
-        f"{preview}{details}\nФото: {len(photos)}\n\nВыберите направление:",
+        f"{preview}{details}\n{_quote_images_summary(data)}\n\nВыберите направление:",
         parse_mode="HTML", reply_markup=_direction_kb(),
     )
     return ASK_DIRECTION
@@ -790,7 +825,7 @@ async def receive_manual_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE) ->
         ctx.user_data["_manual"]["notes"] = notes
         await update.message.reply_text("Введите полную цену автомобиля в евро.")
         return MANUAL_PRICE
-    return await _finish_manual_input(update, ctx, notes, price)
+    return await _manual_quote_input(update, ctx, notes, price)
 
 
 async def receive_manual_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
@@ -799,7 +834,7 @@ async def receive_manual_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -
     except ValueError as exc:
         await update.message.reply_text(str(exc))
         return None
-    return await _finish_manual_input(update, ctx, ctx.user_data["_manual"]["notes"], price)
+    return await _manual_quote_input(update, ctx, ctx.user_data["_manual"]["notes"], price)
 
 
 async def receive_pdf(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
@@ -814,7 +849,7 @@ async def receive_pdf(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     except (ValueError, TelegramError) as exc:
         await wait.edit_text(f"❌ {exc}")
         return WAIT_URL
-    await add_pdf_vin_images(data)
+    await add_vin_images(data)
     ctx.user_data.clear()
     ctx.user_data.update(data)
     if data["price_eur"] is None:
@@ -826,20 +861,21 @@ async def receive_pdf(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         return PDF_PRICE
     await wait.edit_text(
         f"<b>{escape(data['title'])}</b> · {fmt_eur(data['price_eur'])}\n"
-        f"{_pdf_images_summary(data)}\n\nВыберите направление:",
+        f"{_quote_images_summary(data)}\n\nВыберите направление:",
         parse_mode="HTML", reply_markup=_direction_kb(),
     )
     return ASK_DIRECTION
 
 
-def _pdf_images_summary(data: dict) -> str:
+def _quote_images_summary(data: dict) -> str:
     if data.get("vin_render_photos"):
         return f"Рендеры по VIN: {len(data['vin_render_photos'])}"
     if data.get("vin_images_status") == "unavailable":
         return "Рендеры по VIN недоступны. Свои фото можно добавить позже."
     if data.get("vin_images_status") == "unconfigured":
         return "Поиск рендеров по VIN пока не подключён. Свои фото можно добавить позже."
-    return f"Фото в PDF: {len(data['photos'])}"
+    label = "Фото в PDF" if data.get("source") == "pdf" else "Фото"
+    return f"{label}: {len(data['photos'])}"
 
 
 async def receive_pdf_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
@@ -852,7 +888,7 @@ async def receive_pdf_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> i
     data["price_eur"] = price
     await update.message.reply_text(
         f"<b>{escape(data['title'])}</b> · {fmt_eur(price)}\n"
-        f"{_pdf_images_summary(data)}\n\nВыберите направление:",
+        f"{_quote_images_summary(data)}\n\nВыберите направление:",
         parse_mode="HTML", reply_markup=_direction_kb(),
     )
     return ASK_DIRECTION
@@ -2566,6 +2602,11 @@ def build_application(token: str):
             MANUAL_PRICE: [
                 MessageHandler(filters.PHOTO | filters.Document.IMAGE, receive_manual_photo),
                 MessageHandler(_text, receive_manual_price),
+            ],
+            MANUAL_VIN: [
+                CallbackQueryHandler(receive_manual_vin, pattern=r"^manual:skip_vin$"),
+                MessageHandler(filters.PHOTO | filters.Document.IMAGE, receive_manual_photo),
+                MessageHandler(_text, receive_manual_vin),
             ],
             PDF_PRICE: [MessageHandler(_text, receive_pdf_price)],
             WAIT_URL: [

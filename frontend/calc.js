@@ -1,6 +1,6 @@
 // Экран «Расчёт» — пошаговый визард одной прокручиваемой страницей.
 // Заполненные шаги сворачиваются в компактную строку, следующий раскрывается.
-import { api } from './api.js?v=10';
+import { api } from './api.js?v=13';
 import {
   h, frag, icon, switchToggle, fmtEur, fmtRub, fmtInt, toNum, toast,
   stateLoading, stateError, errBox, debounce, keepFocus,
@@ -70,7 +70,7 @@ let progressTimer = null;
 
 function freshState() {
   return {
-    sourceMode: 'link', url: '', manualNotes: '', manualPrice: '', files: [],
+    sourceMode: 'link', url: '', manualNotes: '', manualPrice: '', manualVin: '', files: [],
     pendingPdf: null, pdfPrice: '',
     uploadingPhotos: false, photoUploadError: '', textOnly: false,
     parsing: false, parseError: '', progressIdx: 0,
@@ -263,6 +263,14 @@ function stepLink() {
               'data-focus-key': 'manual-price', oninput: (e) => { st.manualPrice = e.target.value; },
             }),
           ),
+          h('label', { class: 'field', style: { display: 'block' } },
+            h('span', { class: 'field-label', text: 'VIN (необязательно)' }),
+            h('input', {
+              class: 'input', maxlength: 17, value: st.manualVin, autocomplete: 'off', autocapitalize: 'characters',
+              'data-focus-key': 'manual-vin', oninput: (e) => { st.manualVin = e.target.value; },
+            }),
+            h('span', { class: 'hint small', text: 'Если фото нет, по VIN Mercedes попробуем найти заводские рендеры.' }),
+          ),
         );
       }
       return h('div', {},
@@ -283,8 +291,8 @@ async function doParse() {
   if (mode === 'pdf' && pendingPdf && !st.pdfPrice.trim()) { toast('Введите цену в евро', 'error'); return; }
   if (mode === 'pdf' && !pendingPdf && !st.files.length) { toast('Выберите PDF', 'error'); return; }
   if (mode === 'pdf' && st.files[0]?.size > 15 * 1024 * 1024) { toast('Поддерживаются PDF до 15 МБ', 'error'); return; }
-  if (mode === 'manual' && (!st.manualNotes.trim() || !st.files.length)) {
-    toast('Добавьте фотографии и описание автомобиля', 'error'); return;
+  if (mode === 'manual' && !st.manualNotes.trim()) {
+    toast('Добавьте описание автомобиля', 'error'); return;
   }
   if (mode === 'manual' && !validPhotoFiles(st.files)) return;
 
@@ -296,7 +304,7 @@ async function doParse() {
     const r = await (pendingPdf ? api.pdfPrice(pendingPdf.draft_id, st.pdfPrice.trim())
       : mode === 'link' ? api.parse(url)
       : mode === 'pdf' ? api.parsePdf(st.files[0])
-      : api.parseManual(st.manualNotes.trim(), st.manualPrice.trim(), st.files));
+      : api.parseManual(st.manualNotes.trim(), st.manualPrice.trim(), st.manualVin.trim(), st.files));
     if (mode === 'pdf' && r.car.price_eur == null) {
       st.pendingPdf = r;
       st.files = [];

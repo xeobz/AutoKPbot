@@ -54,7 +54,7 @@ from kpsend import CONTACT, build_captions, delivery_for, pick_photos, send_kp
 from manual_quote import manual_price, normalise_manual_quote, split_manual_input
 from quote_media import MAX_PHOTOS, photo_path, save_photo
 from quote_pdf import MAX_PDF_BYTES, parse_quote_pdf
-from vin_images import add_pdf_vin_images
+from vin_images import VIN_PATTERN, add_vin_images, extract_vin
 from scraper import find_listing_url, scrape
 from sheets import append_quote_row, update_car_row
 from storage import (
@@ -390,7 +390,8 @@ async def _upload_photos(files: list[UploadFile]) -> list[str]:
 async def parse_manual(
     description: str = Form(..., max_length=12000),
     price: str = Form("", max_length=80),
-    photos: list[UploadFile] = File(...),
+    vin: str = Form("", max_length=32),
+    photos: list[UploadFile] = File(default=[]),
     user: dict = Depends(current_user),
 ):
     try:
@@ -398,10 +399,15 @@ async def parse_manual(
         amount = manual_price(price.strip()) if price.strip() else price_from_text
         if not notes or amount is None:
             raise ValueError("Укажите описание автомобиля и цену в евро")
+        vin = vin.strip().upper()
+        if vin and not VIN_PATTERN.fullmatch(vin):
+            raise ValueError("Введите VIN из 17 символов или оставьте поле пустым")
         data = await normalise_manual_quote(notes, amount, [])
+        data["vin"] = vin or extract_vin(notes)
         data["photos"] = data["all_photos"] = await _upload_photos(photos)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    await add_vin_images(data)
     return _new_draft(data, user)
 
 
@@ -411,7 +417,7 @@ async def parse_pdf(file: UploadFile = File(...), user: dict = Depends(current_u
         data = await asyncio.to_thread(parse_quote_pdf, await file.read(MAX_PDF_BYTES + 1))
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    await add_pdf_vin_images(data)
+    await add_vin_images(data)
     return _new_draft(data, user)
 
 

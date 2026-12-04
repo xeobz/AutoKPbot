@@ -46,8 +46,8 @@ async def _download(client: httpx.AsyncClient, image_id: str) -> str:
     return await asyncio.to_thread(save_photo, bytes(body))
 
 
-async def add_pdf_vin_images(data: dict) -> None:
-    """Fill an empty PDF gallery while keeping the quote usable on provider failure."""
+async def add_vin_images(data: dict) -> None:
+    """Fill an empty quote gallery while keeping the quote usable on provider failure."""
     vin = data.get("vin", "")
     if data.get("photos") or not VIN_PATTERN.fullmatch(vin) or not vin.startswith(MERCEDES_PREFIXES):
         return
