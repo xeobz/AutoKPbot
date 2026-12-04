@@ -2,7 +2,7 @@
 import { api } from './api.js?v=8';
 import { initTg, mainButton, haptic } from './tg.js?v=8';
 import { h, stateLoading, stateError } from './ui.js?v=8';
-import { renderCalc } from './calc.js?v=8';
+import { renderCalc } from './calc.js?v=9';
 import { renderHistory } from './history.js?v=8';
 import { renderSettings } from './settings.js?v=8';
 import { renderDraft } from './draft.js?v=8';

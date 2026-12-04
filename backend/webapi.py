@@ -24,9 +24,11 @@ from pathlib import Path
 from urllib.parse import parse_qsl
 
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from PIL import Image
 from pydantic import BaseModel
 from telegram import Bot
 
@@ -49,6 +51,9 @@ from calc import (
 )
 from kp import CAPTION_LIMIT, build_kp_parts, tg_len
 from kpsend import CONTACT, build_captions, delivery_for, pick_photos, send_kp
+from manual_quote import manual_price, normalise_manual_quote, split_manual_input
+from quote_media import MAX_PHOTOS, photo_path, save_photo
+from quote_pdf import MAX_PDF_BYTES, parse_quote_pdf
 from scraper import find_listing_url, scrape
 from sheets import append_quote_row, update_car_row
 from storage import (
@@ -227,6 +232,17 @@ class HistoryEditReq(BaseModel):
 
 # ── Вспомогательное ──────────────────────────────────────────────────────────
 
+def _photo_signature(reference: str) -> str:
+    return hmac.new(TOKEN.encode(), reference.encode(), hashlib.sha256).hexdigest()
+
+
+def _web_photo(reference: str) -> str:
+    if photo_path(reference):
+        photo_id = reference.split(":", 1)[1]
+        return f"/api/quote-photo/{photo_id}/{_photo_signature(reference)}"
+    return reference
+
+
 def _car_payload(d: dict) -> dict:
     """Данные авто для фронта."""
     return {
@@ -244,7 +260,7 @@ def _car_payload(d: dict) -> dict:
         "engine_l":  d.get("engine_l"),
         "fuel":      d.get("fuel", ""),
         "gearbox":   d.get("gearbox", ""),
-        "photos":    d.get("photos", []),
+        "photos":    [_web_photo(ref) for ref in d.get("photos", [])],
         "features":  d.get("features", []),
         "source":    d.get("source", ""),
         "url":       d.get("url", ""),
@@ -322,6 +338,89 @@ async def _write_row(d: dict) -> tuple[int, int]:
 api = APIRouter()
 
 
+@api.get("/quote-photo/{photo_id}/{signature}")
+async def quote_photo(photo_id: str, signature: str):
+    reference = f"quote-photo:{photo_id}"
+    path = photo_path(reference)
+    if (not TOKEN or not path or not re.fullmatch(r"[a-f0-9]{64}", signature)
+            or not hmac.compare_digest(signature, _photo_signature(reference)) or not path.is_file()):
+        raise HTTPException(404, "Фото не найдено")
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+
+
+def _new_draft(data: dict, user: dict) -> dict:
+    draft_id = uuid.uuid4().hex[:12]
+    save_draft(draft_id, user["id"], user["id"], data)
+    return {"draft_id": draft_id, "car": _car_payload(data)}
+
+
+MAX_UPLOAD_PHOTO_BYTES = 8 * 1024 * 1024
+
+
+async def _upload_photos(files: list[UploadFile]) -> list[str]:
+    if len(files) > MAX_PHOTOS:
+        raise ValueError(f"Загрузите до {MAX_PHOTOS} фотографий")
+    if sum(file.size or 0 for file in files) > 30 * 1024 * 1024:
+        raise ValueError("Общий размер фотографий должен быть до 30 МБ")
+    saved = []
+    try:
+        for file in files:
+            data = await file.read(MAX_UPLOAD_PHOTO_BYTES + 1)
+            if len(data) > MAX_UPLOAD_PHOTO_BYTES:
+                raise ValueError("Размер одной фотографии должен быть до 8 МБ")
+            try:
+                saved.append(await asyncio.to_thread(save_photo, data))
+            except (OSError, Image.DecompressionBombError) as exc:
+                raise ValueError("Не удалось открыть фото. Попробуйте загрузить JPEG или PNG") from exc
+    except Exception:
+        for ref in saved:
+            photo_path(ref).unlink(missing_ok=True)
+        raise
+    return saved
+
+
+@api.post("/parse/manual")
+async def parse_manual(
+    description: str = Form(..., max_length=12000),
+    price: str = Form("", max_length=80),
+    photos: list[UploadFile] = File(...),
+    user: dict = Depends(current_user),
+):
+    try:
+        notes, price_from_text = split_manual_input(description.strip())
+        amount = manual_price(price.strip()) if price.strip() else price_from_text
+        if not notes or amount is None:
+            raise ValueError("Укажите описание автомобиля и цену в евро")
+        data = await normalise_manual_quote(notes, amount, [])
+        data["photos"] = data["all_photos"] = await _upload_photos(photos)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return _new_draft(data, user)
+
+
+@api.post("/parse/pdf")
+async def parse_pdf(file: UploadFile = File(...), user: dict = Depends(current_user)):
+    try:
+        data = await asyncio.to_thread(parse_quote_pdf, await file.read(MAX_PDF_BYTES + 1))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return _new_draft(data, user)
+
+
+@api.post("/parse/pdf/{draft_id}/photos")
+async def pdf_photos(draft_id: str, photos: list[UploadFile] = File(...), user: dict = Depends(current_user)):
+    rec = _load_draft(draft_id, user)
+    data = rec["data"]
+    if data.get("source") != "pdf":
+        raise HTTPException(400, "Этот черновик создан без PDF")
+    try:
+        photos_from_upload = await _upload_photos(photos)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    data["photos"] = data["all_photos"] = photos_from_upload
+    return _new_draft(data, user)
+
+
 @api.get("/me")
 async def me(user: dict = Depends(current_user)):
     return {
@@ -353,9 +452,7 @@ async def parse(req: ParseReq, user: dict = Depends(current_user)):
     data = dict(scraped)
     data.update({"url": url, "source": source, "car_name": title, "title": title})
 
-    draft_id = uuid.uuid4().hex[:12]
-    save_draft(draft_id, user["id"], user["id"], data)
-    return {"draft_id": draft_id, "car": _car_payload(data)}
+    return _new_draft(data, user)
 
 
 @api.post("/calc")
@@ -435,7 +532,8 @@ async def submit(req: SubmitReq, user: dict = Depends(current_user)):
     close_draft(req.draft_id)
 
     # Режим «без КП»: строка в таблице нужна, текст и фото — нет
-    sent = await _send(rec["chat_id"], car_num, d, req.photos) if req.with_kp else False
+    photos = req.photos if d.get("source") in ("pdf", "manual") else req.photos or None
+    sent = await _send(rec["chat_id"], car_num, d, photos) if req.with_kp else False
     return {"car_num": car_num, "sheet_row": sheet_row, "sent": sent, "with_kp": req.with_kp}
 
 
@@ -446,7 +544,9 @@ async def _send(chat_id: int, car_num, d: dict, photos: list[str] | None) -> boo
         log.error("КП #%s не отправлено: бот не инициализирован", car_num)
         return False
     try:
-        await send_kp(bot, chat_id, car_num, d, photos=photos or None)
+        aliases = {_web_photo(ref): ref for ref in d.get("photos", [])}
+        chosen = [aliases.get(ref, ref) for ref in photos] if photos is not None else None
+        await send_kp(bot, chat_id, car_num, d, photos=chosen)
         return True
     except Exception:
         log.exception("КП #%s не отправлено в чат %s", car_num, chat_id)
@@ -576,7 +676,7 @@ async def history_send_kp(item_id: int, req: PhotosReq, user: dict = Depends(cur
     if rec["user_id"] != user["id"] and not user["is_admin"]:
         raise HTTPException(403, "Это чужая запись")
     data = json.loads(rec["data_json"])
-    sent = await _send(user["id"], rec["car_num"], data, req.photos)
+    sent = await _send(user["id"], rec["car_num"], data, req.photos or None)
     if not sent:
         raise HTTPException(502, "Не удалось отправить КП в телеграм")
     return {"sent": True}
@@ -591,8 +691,8 @@ async def draft_get(draft_id: str, user: dict = Depends(current_user)):
     return {
         "stage":       "photos",
         "car":         _car_payload(d),
-        "photos":      d.get("photos", []),
-        "preselected": d.get("chosen_photos") or pick_photos(d.get("photos", [])),
+        "photos":      [_web_photo(ref) for ref in d.get("photos", [])],
+        "preselected": [_web_photo(ref) for ref in (d.get("chosen_photos") or pick_photos(d.get("photos", [])))],
         "car_num":     d.get("car_num"),
         "total_rub":   total_rub(d) if d.get("direction") else None,
     }

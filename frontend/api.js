@@ -54,7 +54,8 @@ export async function request(path, { method = 'GET', body } = {}) {
   const headers = {};
   const id = initData();
   if (id) headers['X-Init-Data'] = id; // в браузере заголовка нет — сервер пустит в dev-режиме
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const multipart = body instanceof FormData;
+  if (body !== undefined && !multipart) headers['Content-Type'] = 'application/json';
 
   const ctrl = AbortController ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutFor(path)) : null;
@@ -64,7 +65,7 @@ export async function request(path, { method = 'GET', body } = {}) {
     res = await fetch(path, {
       method,
       headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined || multipart ? body : JSON.stringify(body),
       signal: ctrl ? ctrl.signal : undefined,
     });
   } catch (e) {
@@ -94,10 +95,20 @@ export async function request(path, { method = 'GET', body } = {}) {
 const get = (p) => request(p);
 const post = (p, body) => request(p, { method: 'POST', body: body || {} });
 
+function upload(path, fields, files = []) {
+  const body = new FormData();
+  for (const [key, value] of Object.entries(fields)) body.append(key, value);
+  for (const file of files) body.append('photos', file);
+  return post(path, body);
+}
+
 export const api = {
   me: () => get('/api/me'),
   balance: () => get('/api/balance'),
   parse: (url) => post('/api/parse', { url }),
+  parseManual: (description, price, photos) => upload('/api/parse/manual', { description, price }, photos),
+  parsePdf: (file) => upload('/api/parse/pdf', { file }),
+  pdfPhotos: (draftId, photos) => upload(`/api/parse/pdf/${encodeURIComponent(draftId)}/photos`, {}, photos),
   calc: (payload) => post('/api/calc', payload),
   preview: (payload) => post('/api/preview', payload),
   submit: (payload) => post('/api/submit', payload),

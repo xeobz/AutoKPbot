@@ -1,6 +1,6 @@
 // Экран «Расчёт» — пошаговый визард одной прокручиваемой страницей.
 // Заполненные шаги сворачиваются в компактную строку, следующий раскрывается.
-import { api } from './api.js?v=8';
+import { api } from './api.js?v=9';
 import {
   h, frag, icon, switchToggle, fmtEur, fmtRub, fmtInt, toNum, toast,
   stateLoading, stateError, errBox, debounce, keepFocus,
@@ -70,7 +70,8 @@ let progressTimer = null;
 
 function freshState() {
   return {
-    url: '',
+    sourceMode: 'link', url: '', manualNotes: '', manualPrice: '', files: [],
+    uploadingPhotos: false, photoUploadError: '', textOnly: false,
     parsing: false, parseError: '', progressIdx: 0,
     draftId: null, car: null,
     direction: null,
@@ -130,7 +131,7 @@ function build() {
     parts.push(calcBlock());
     if (st.withKp) {
       parts.push(photosBlock());
-      if (st.photos.length) parts.push(previewBlock());
+      if (st.photos.length || st.textOnly) parts.push(previewBlock());
     }
     if (st.confirming) parts.push(confirmBlock());
   }
@@ -157,10 +158,27 @@ function step({ key, num, title, summary, done, body, aside }) {
   );
 }
 
-/* --- 1. Ссылка --- */
+const SOURCE_MODES = [
+  ['link', 'По ссылке'],
+  ['pdf', 'Из PDF'],
+  ['manual', 'Вручную'],
+];
+
+function fileField(label, accept, multiple, onSelect, selection = '', disabled = false) {
+  return h('label', { class: 'field', style: { display: 'block' } },
+    h('span', { class: 'field-label', text: label }),
+    h('input', {
+      class: 'input', type: 'file', accept, multiple, disabled,
+      onchange: (e) => onSelect(Array.from(e.target.files)),
+    }),
+    selection ? h('span', { class: 'hint small', text: selection }) : null,
+  );
+}
+
+/* --- 1. Данные автомобиля --- */
 function stepLink() {
   return step({
-    key: 'link', num: 1, title: 'Ссылка', done: !!st.car,
+    key: 'link', num: 1, title: 'Данные автомобиля', done: !!st.car,
     summary: st.car ? st.car.title : '',
     // Режим: с КП — фото и текст для клиента; без КП — только запись в таблицу
     aside: switchToggle({
@@ -171,16 +189,17 @@ function stepLink() {
         st.withKp = on;
         if (!on) { st.preview = null; st.previewError = ''; }
         render();
-        if (on && st.photos.length) schedulePreview();
+        if (on && (st.photos.length || st.textOnly)) schedulePreview();
       },
     }),
     body: () => {
       if (st.parsing) {
         return h('div', {},
           h('div', { class: 'row' }, h('span', { class: 'spinner' }), ' ',
-            h('span', { text: PROGRESS_TEXTS[Math.min(st.progressIdx, PROGRESS_TEXTS.length - 1)] })),
+            h('span', { text: st.sourceMode === 'link'
+              ? PROGRESS_TEXTS[Math.min(st.progressIdx, PROGRESS_TEXTS.length - 1)]
+              : st.sourceMode === 'pdf' ? 'Читаем конфигурацию из PDF…' : 'Обрабатываем описание и фото…' })),
           h('div', { class: 'progress' }, h('div', { class: 'progress-bar' })),
-          h('div', { class: 'hint small mt8', text: 'Объявление может открываться до минуты — не закрывайте окно.' }),
         );
       }
       const input = h('input', {
@@ -189,28 +208,79 @@ function stepLink() {
         oninput: (e) => { st.url = e.target.value; },
         onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); doParse(); } },
       });
-      return h('div', {},
-        h('div', { class: 'field' },
+      const sourcePicker = h('div', { class: 'row row-wrap mb8', role: 'group', 'aria-label': 'Источник данных' },
+        SOURCE_MODES.map(([mode, label]) => h('button', {
+          class: 'chip', type: 'button', text: label,
+          'aria-pressed': String(st.sourceMode === mode),
+          onclick: () => {
+            if (st.sourceMode === mode) return;
+            st = { ...freshState(), sourceMode: mode, withKp: st.withKp };
+            ++calcSeq; ++previewSeq;
+            render();
+          },
+        })),
+      );
+      const selectFiles = (files) => { st.files = files; render(); };
+      let fields;
+      if (st.sourceMode === 'link') {
+        fields = h('div', { class: 'field' },
           input,
           h('div', { class: 'hint small mt8', text: 'Подходят mobile.de, AutoScout24, BMW Stock Locator, Porsche Finder и Mercedes-Benz Store.' }),
-        ),
+        );
+      } else if (st.sourceMode === 'pdf') {
+        fields = fileField('PDF с конфигурацией автомобиля · до 15 МБ',
+          '.pdf,application/pdf', false, selectFiles, st.files[0]?.name);
+      } else {
+        fields = frag(
+          fileField('Фотографии автомобиля · до 24', 'image/*', true, selectFiles,
+            st.files.length ? `Выбрано фото: ${st.files.length}` : ''),
+          h('label', { class: 'field', style: { display: 'block' } },
+            h('span', { class: 'field-label', text: 'Марка, модель, характеристики и комплектация' }),
+            h('textarea', {
+              class: 'input', rows: 5, maxlength: 12000, value: st.manualNotes,
+              'data-focus-key': 'manual-notes', oninput: (e) => { st.manualNotes = e.target.value; },
+            }),
+          ),
+          h('label', { class: 'field', style: { display: 'block' } },
+            h('span', { class: 'field-label', text: 'Цена в евро (если не указана в описании)' }),
+            h('input', {
+              class: 'input', inputmode: 'decimal', maxlength: 80, value: st.manualPrice,
+              'data-focus-key': 'manual-price', oninput: (e) => { st.manualPrice = e.target.value; },
+            }),
+          ),
+        );
+      }
+      return h('div', {},
+        sourcePicker, fields,
         st.parseError ? h('div', { class: 'mb8' }, errBox(st.parseError)) : null,
-        h('button', { class: 'btn btn-wide', type: 'button', text: 'Загрузить', onclick: doParse }),
+        h('button', { class: 'btn btn-wide', type: 'button', text: st.sourceMode === 'link' ? 'Загрузить' : 'Продолжить', onclick: doParse }),
       );
     },
   });
 }
 
 async function doParse() {
+  if (st.parsing) return;
+  const mode = st.sourceMode;
   const url = (st.url || '').trim();
-  if (!url) { toast('Вставьте ссылку на объявление', 'error'); return; }
+  if (mode === 'link' && !url) { toast('Вставьте ссылку на объявление', 'error'); return; }
+  if (mode === 'pdf' && !st.files.length) { toast('Выберите PDF', 'error'); return; }
+  if (mode === 'pdf' && st.files[0].size > 15 * 1024 * 1024) { toast('Поддерживаются PDF до 15 МБ', 'error'); return; }
+  if (mode === 'manual' && (!st.manualNotes.trim() || !st.files.length)) {
+    toast('Добавьте фотографии и описание автомобиля', 'error'); return;
+  }
+  if (mode === 'manual' && !validPhotoFiles(st.files)) return;
 
   st.parsing = true; st.parseError = ''; st.progressIdx = 0; st.open = 'link';
   render();
   startProgress();
 
   try {
-    const r = await api.parse(url);
+    const r = await (mode === 'link' ? api.parse(url)
+      : mode === 'pdf' ? api.parsePdf(st.files[0])
+      : api.parseManual(st.manualNotes.trim(), st.manualPrice.trim(), st.files));
+    ++calcSeq; ++previewSeq;
+    st = { ...freshState(), sourceMode: mode, withKp: st.withKp };
     st.draftId = r && r.draft_id;
     st.car = (r && r.car) || null;
     st.photos = [];
@@ -226,6 +296,16 @@ async function doParse() {
     stopProgress();
     render();
   }
+}
+
+function validPhotoFiles(files) {
+  const mb = 1024 * 1024;
+  if (files.length > 24 || files.some((file) => file.size > 8 * mb)
+      || files.reduce((size, file) => size + file.size, 0) > 30 * mb) {
+    toast('До 24 фотографий, до 8 МБ на фото и до 30 МБ всего', 'error');
+    return false;
+  }
+  return true;
 }
 
 function startProgress() {
@@ -727,7 +807,7 @@ function confirmBlock() {
     ...(asksUtil() ? [['Утиль', st.utilChosen
       ? `${fmtRub(toNum(st.fields.util_rub))}${Number(toNum(st.fields.util_rub)) === reducedUtil() ? ' · льготный' : ''}`
       : '—']] : []),
-    ...(st.withKp ? [['Фото', `${st.photos.length} шт.`]] : []),
+    ...(st.withKp ? [['Фото', st.textOnly ? 'Без фото' : `${st.photos.length} шт.`]] : []),
     ['Итого', st.calc ? st.calc.total_label ?? fmtRub(st.calc.total_rub) : '—'],
   ];
   return h('section', { class: 'card card-pad' },
@@ -756,8 +836,26 @@ function photosBlock() {
   const all = (st.car && st.car.photos) || [];
   return h('section', { class: 'card card-pad' },
     h('h2', { class: 'card-title', text: 'Фото для КП' }),
-    all.length === 0
-      ? h('div', { class: 'hint', text: 'В объявлении не нашлось фотографий — КП уйдёт текстом.' })
+    st.car.source === 'pdf' ? frag(
+      fileField('Загрузить свои фото вместо фото из PDF', 'image/*', true,
+        replacePdfPhotos, '', st.uploadingPhotos || st.submitting),
+      st.uploadingPhotos ? stateLoading('Загружаем фотографии…') : null,
+      st.photoUploadError ? errBox(st.photoUploadError) : null,
+    ) : null,
+    ['pdf', 'manual'].includes(st.car.source) ? h('label', { class: 'row mb8' },
+      h('input', {
+        type: 'checkbox', checked: st.textOnly,
+        onchange: (e) => {
+          st.textOnly = e.target.checked;
+          render();
+          if (st.textOnly || st.photos.length) schedulePreview();
+        },
+      }), 'Отправить КП без фото',
+    ) : null,
+    st.textOnly ? null : all.length === 0
+      ? h('div', { class: 'hint', text: st.car.source === 'pdf'
+        ? 'В PDF нет фотографий. Загрузите свои или продолжите без фото.'
+        : 'Фотографии не найдены.' })
       : frag(
         galleryBar({
           selectedCount: st.photos.length,
@@ -772,6 +870,32 @@ function photosBlock() {
         h('div', { class: 'hint small mt8', text: 'Порядок важен: первое фото несёт текст КП.' }),
       ),
   );
+}
+
+async function replacePdfPhotos(files) {
+  if (!files.length || st.uploadingPhotos || st.submitting || !validPhotoFiles(files)) return;
+  const state = st;
+  const draftId = st.draftId;
+  st.uploadingPhotos = true;
+  st.photoUploadError = '';
+  render();
+  try {
+    const result = await api.pdfPhotos(draftId, files);
+    if (st !== state || st.draftId !== draftId) return;
+    st.draftId = result.draft_id;
+    st.car = result.car;
+    st.photos = [];
+    st.preview = null;
+    st.previewError = '';
+    st.previewLoading = false;
+    ++previewSeq;
+    if (st.textOnly) schedulePreview();
+  } catch (e) {
+    state.photoUploadError = e.message;
+  } finally {
+    state.uploadingPhotos = false;
+    render();
+  }
 }
 
 /* --- 10. Предпросмотр --- */
@@ -852,7 +976,7 @@ async function recalcNow() {
     if (seq === calcSeq) {
       st.calcLoading = false;
       render();
-      if (st.photos.length) schedulePreview();
+      if (st.photos.length || st.textOnly) schedulePreview();
     }
   }
 }
@@ -861,13 +985,13 @@ const schedulePreview = debounce(() => loadPreview(), 400);
 
 async function loadPreview() {
   if (!st.withKp) return;
-  if (!st.draftId || !st.direction || !st.photos.length ||
+  if (!st.draftId || !st.direction || (!st.photos.length && !st.textOnly) ||
       (st.direction === 'bishkek_rf' ? !st.calc : !st.vat)) return;
   const seq = ++previewSeq;
   st.previewLoading = true;
   render();
   try {
-    const r = await api.preview({ ...calcBody(), photos: st.photos });
+    const r = await api.preview({ ...calcBody(), photos: st.textOnly ? [] : st.photos });
     if (seq !== previewSeq) return;
     st.preview = r;
     st.previewError = '';
@@ -883,7 +1007,8 @@ async function loadPreview() {
 
 function isReady() {
   // Фото нужны только когда готовим КП
-  const photosOk = !st.withKp || st.photos.length > 0;
+  const photosOk = !st.withKp || st.textOnly || st.photos.length > 0;
+  if (st.parsing || st.uploadingPhotos) return false;
   if (st.direction === 'bishkek_rf') return !!(st.draftId && st.counterparty.trim() && st.calc && photosOk);
   // Утиль не подставляем молча: льготный положен не всякой машине
   const utilOk = !asksUtil() || st.utilChosen;
@@ -926,7 +1051,7 @@ async function doSubmit() {
     const r = await api.submit({
       ...calcBody(),
       counterparty: st.counterparty.trim(),
-      photos: st.withKp ? st.photos : [],
+      photos: st.withKp && !st.textOnly ? st.photos : [],
       with_kp: st.withKp,
     });
     st.done = { ...(r || {}), withKp: st.withKp };

@@ -42,6 +42,19 @@ jobs:
             # ── Обновляем зависимости ───────────────────────────────────────
             /opt/autokpbot/venv/bin/pip install -r backend/requirements.txt -q
 
+            # Поднимаем лимит загрузки без замены HTTPS-конфига certbot.
+            if systemctl is-active --quiet nginx; then
+              upload_conf=/etc/nginx/conf.d/autokp-upload.conf
+              if ! cmp -s deploy/autokp-upload.conf "$upload_conf"; then
+                cp deploy/autokp-upload.conf "$upload_conf"
+                if ! nginx -t; then
+                  rm -f "$upload_conf"
+                  exit 1
+                fi
+                systemctl reload nginx
+              fi
+            fi
+
             # ── Перезапускаем бота и мини-апп ──────────────────────────────
             systemctl restart autokpbot
             systemctl restart autokpweb || echo "⚠️ autokpweb не установлен — см. DEPLOY.md"
