@@ -2666,7 +2666,7 @@ def build_application(token: str):
     # Утренний запрос курса — 8:00 по Москве
     if app.job_queue:
         app.job_queue.run_daily(job_ask_rates, time=RATES_ASK_TIME, name="ask_rates")
-        app.job_queue.run_daily(_job_akcenta_rates, time=time(hour=12, tzinfo=MSK), name="akcenta_rates")
+        app.job_queue.run_daily(_job_akcenta_rates, time=time(hour=8, tzinfo=MSK), name="akcenta_rates")
         # Зависший Chrome от парсера держит память — подчищаем раз в 10 минут
         app.job_queue.run_repeating(_job_kill_stale_chrome, interval=600, first=30,
                                     name="kill_stale_chrome")
