@@ -22,7 +22,7 @@ BMW_URL = re.compile(
     re.I,
 )
 PORSCHE_URL = re.compile(
-    r"https?://finder\.porsche\.com/(?:sk/sk-sk|cz/cs-cz|hu/hu-hu)/(?:dealer/)?details/"
+    r"https?://finder\.porsche\.com/(?:sk/sk-sk|cz/cs-cz|hu/hu-hu|de/de-de)/(?:dealer/)?details/"
     r"[a-z0-9]+(?:-[a-z0-9]+)*-(?P<id>[a-z0-9]{6})(?=$|[/?#\s<>\])])",
     re.I,
 )
