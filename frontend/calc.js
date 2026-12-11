@@ -7,7 +7,7 @@ import {
 } from './ui.js?v=8';
 import { mainButton, haptic } from './tg.js?v=8';
 import { photoGrid, galleryBar } from './gallery.js?v=8';
-import { getMe } from './app.js?v=8';
+import { getMe } from './app.js?v=14';
 
 // Подпись у направления вместо декоративной картинки — она несёт смысл
 export const DIRECTIONS = [
@@ -76,7 +76,7 @@ function freshState() {
     parsing: false, parseError: '', progressIdx: 0,
     draftId: null, car: null,
     direction: null,
-    bishkekRfText: '',
+    bishkekRf: {},
     rateMarkup: null,       // наценка к курсу дня, спрашиваем как в боте
     counterparty: '', counterpartyDone: false,
     vat: null,
@@ -122,9 +122,9 @@ function build() {
   const parts = [stepLink()];
   if (st.car) parts.push(carCard(), stepDirection());
   const rf = st.direction === 'bishkek_rf';
-  if (st.direction && !rf) parts.push(stepRate());
-  if (st.rateMarkup || rf) parts.push(stepCounterparty());
-  if (st.counterpartyDone) parts.push(rf ? stepBishkekRf() : stepVat());
+  if (st.direction) parts.push(stepRate());
+  if (st.rateMarkup) parts.push(stepCounterparty());
+  if (st.rateMarkup && st.counterpartyDone) parts.push(rf ? stepBishkekRf() : stepVat());
   if (st.vat && !rf) parts.push(stepBuyback());
   if (rf ? st.calc : st.buybackChosen) {
     if (!rf && fieldList().length) parts.push(stepFields());
@@ -381,7 +381,9 @@ function stepDirection() {
         onclick: () => {
           haptic.select();
           st.direction = d.key;
-          st.open = d.key === 'bishkek_rf' ? 'counterparty' : 'rate';
+          st.open = 'rate';
+          st.rateMarkup = null;
+          st.confirming = false;
           st.calc = null;
           st.preview = null;
           st.calcError = '';
@@ -473,27 +475,45 @@ function stepCounterparty() {
 }
 
 function stepBishkekRf() {
+  const fields = [
+    ['seller', 'Продавец'], ['price_usd', 'Цена авто, $'],
+    ['buyback', 'Выкуп, $'], ['commission', 'Комиссия продавца, $'],
+    ['cashout', 'Обналичка, $'], ['logistics', 'Логистика, $'],
+    ['broker', 'Брокер, ₽'], ['util', 'Утиль, ₽'],
+  ];
   return step({
     key: 'bishkekRF', num: 5, title: 'Данные для Бишкек–РФ', done: !!st.calc,
     body: () => h('div', { class: 'field' },
-      h('label', { for: 'bishkek-rf-values', text: 'Одно значение на строку. Для отсутствующих расходов укажите 0.' }),
-      h('textarea', {
-        id: 'bishkek-rf-values', class: 'input', rows: 10,
-        placeholder: 'Продавец\nЦена, $\nВыкуп\nКомиссия продавца\nОбналичка\nЛогистика\nКурс $, ₽\nБрокер\nУтиль\nИтого, ₽',
-        value: st.bishkekRfText,
-        oninput: (event) => {
-          st.bishkekRfText = event.target.value;
-          st.calc = null;
-          st.preview = null;
-          st.calcLoading = false;
-          st.previewLoading = false;
-          ++calcSeq;
-          ++previewSeq;
-          syncMainButton();
-        },
+      ...fields.map(([key, label]) => {
+        const required = key === 'seller' || key === 'price_usd';
+        return h('div', { class: 'field' },
+          h('label', { class: 'field-label', for: `rf-${key}`, text: label }),
+          h('input', {
+            id: `rf-${key}`, class: 'input', inputmode: key === 'seller' ? 'text' : 'decimal',
+            value: st.bishkekRf[key] ?? '', placeholder: required ? '' : '0',
+            'data-focus-key': `rf-${key}`,
+            oninput: (event) => {
+              st.bishkekRf[key] = event.target.value;
+              st.calc = null;
+              st.preview = null;
+              st.calcLoading = false;
+              st.previewLoading = false;
+              st.confirming = false;
+              ++calcSeq;
+              ++previewSeq;
+              render();
+            },
+          }),
+        );
       }),
       st.calcError ? errBox(st.calcError) : null,
-      h('button', { class: 'btn btn-wide', type: 'button', text: 'Проверить данные', onclick: recalcNow }),
+      h('button', { class: 'btn btn-wide', type: 'button', text: 'Рассчитать', onclick: () => {
+        if (!st.bishkekRf.seller?.trim() || !st.bishkekRf.price_usd?.trim()) {
+          toast('Введите продавца и цену автомобиля', 'error');
+          return;
+        }
+        recalcNow();
+      } }),
     ),
   });
 }
@@ -830,8 +850,8 @@ function confirmBlock() {
     ['Авто', c.title || '—'],
     ['Направление', dirLabel(st.direction)],
     ['Контрагент', st.counterparty.trim()],
+    ['Курс USDT→₽', rateSummary() || '—'],
     ...(st.direction === 'bishkek_rf' ? [] : [
-      ['Курс USDT→₽', rateSummary() || '—'],
       ['Выкуп', buybackSummary() || '—'],
     ]),
     // Сумма утиля отличается в сотни раз — её видно перед необратимой отправкой
@@ -983,21 +1003,23 @@ function calcBody() {
   return {
     draft_id: st.draftId,
     direction: st.direction,
-    vat: st.vat,
+    vat: st.vat ?? 1.19,
     rate_markup: st.rateMarkup || 1,
     buyback: { mode: st.buyback.mode, value: Number(st.buyback.value) },
     customs_eur: toNum(st.fields.customs_eur),
     util_rub: toNum(st.fields.util_rub),
     customs_tks_rub: toNum(st.fields.customs_tks_rub),
     evacuator_rub: toNum(st.fields.evacuator_rub),
-    bishkek_rf_text: st.bishkekRfText,
+    bishkek_rf: st.bishkekRf,
   };
 }
 
 const scheduleRecalc = debounce(() => recalcNow(), 400);
 
 async function recalcNow() {
-  if (!st.draftId || !st.direction || (st.direction === 'bishkek_rf' ? !st.bishkekRfText.trim() : !st.vat)) return;
+  if (!st.draftId || !st.direction || (st.direction === 'bishkek_rf'
+    ? !st.rateMarkup || !st.bishkekRf.seller?.trim() || !st.bishkekRf.price_usd?.trim()
+    : !st.vat)) return;
   const seq = ++calcSeq;
   st.calcLoading = true;
   render();
@@ -1046,7 +1068,7 @@ function isReady() {
   // Фото нужны только когда готовим КП
   const photosOk = !st.withKp || st.textOnly || st.photos.length > 0;
   if (st.parsing || st.uploadingPhotos) return false;
-  if (st.direction === 'bishkek_rf') return !!(st.draftId && st.counterparty.trim() && st.calc && photosOk);
+  if (st.direction === 'bishkek_rf') return !!(st.draftId && st.rateMarkup && st.counterparty.trim() && st.calc && !st.calcLoading && photosOk);
   // Утиль не подставляем молча: льготный положен не всякой машине
   const utilOk = !asksUtil() || st.utilChosen;
   return !!(st.draftId && st.direction && st.rateMarkup && st.vat

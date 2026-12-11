@@ -271,23 +271,38 @@ def fmt_quote_eur(amount: float) -> str:
     return f"{amount:,.2f} €".replace(",", " ").replace(".", ",")
 
 
-def parse_bishkek_rf(text: str) -> dict:
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if len(lines) != len(RF_COLUMNS):
-        raise ValueError(f"Введите {len(RF_COLUMNS)} значений по порядку, каждое с новой строки.")
-    if len(lines[0]) > 150:
-        raise ValueError("Имя продавца должно быть не длиннее 150 символов.")
-    values = {"seller": lines[0]}
-    for (key, label), line in zip(RF_COLUMNS[1:], lines[1:]):
-        try:
-            number = float("".join(line.split()).replace(",", "."))
-        except ValueError:
-            number = -1
-        minimum = 0 if key not in {"price_usd", "rate", "total"} else 0.01
-        if not isfinite(number) or number < minimum:
-            raise ValueError(f"Проверьте значение «{label}».")
-        values[key] = number
-    return values
+RF_INPUTS = tuple((key, label) for key, label in RF_COLUMNS if key not in ("rate", "total"))
+
+
+def parse_bishkek_field(key: str, label: str, raw: str) -> str | float:
+    if key == "seller":
+        name = raw.strip()
+        if not 0 < len(name) <= 150:
+            raise ValueError("Введите имя продавца длиной до 150 символов.")
+        return name
+    try:
+        number = float("".join(raw.split()).replace(",", "."))
+    except ValueError:
+        raise ValueError(f"Проверьте значение «{label}».") from None
+    if not isfinite(number) or number < (0.01 if key == "price_usd" else 0):
+        raise ValueError(f"Проверьте значение «{label}».")
+    return number
+
+
+def calculate_bishkek_rf(inputs: dict, rate: float) -> dict:
+    if not isfinite(rate) or rate <= 0:
+        raise ValueError("Укажите курс дня в настройках бота.")
+    values = {}
+    for key, label in RF_INPUTS:
+        raw = str(inputs.get(key, "")).strip()
+        if not raw and key not in ("seller", "price_usd"):
+            raw = "0"
+        values[key] = parse_bishkek_field(key, label, raw)
+    usd = sum(values[key] for key in ("price_usd", "buyback", "commission", "cashout", "logistics"))
+    rub = usd * rate + values["broker"] + values["util"]
+    if not isfinite(rub):
+        raise ValueError("Итог слишком велик. Проверьте введённые суммы.")
+    return {**values, "rate": rate, "total": round(rub, 2)}
 
 
 # ── Строки карточки (одинаковые в боте и в вебе) ─────────────────────────────

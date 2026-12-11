@@ -46,7 +46,7 @@ from calc import (
     netto,
     total_rub,
     total_label,
-    parse_bishkek_rf,
+    calculate_bishkek_rf,
     util_is_reduced,
 )
 from kp import CAPTION_LIMIT, build_kp_parts, tg_len
@@ -197,7 +197,7 @@ class CalcReq(BaseModel):
     rate_markup: float = 1.0     # наценка к утреннему курсу USDT→₽
     customs_tks_rub: float = 0
     evacuator_rub: float = 0
-    bishkek_rf_text: str = ""
+    bishkek_rf: dict[str, str | float] = {}
 
 
 class PreviewReq(CalcReq):
@@ -278,18 +278,18 @@ def _apply_request(base: dict, req: CalcReq) -> dict:
         raise HTTPException(422, "Введите цену автомобиля в евро")
     if req.direction not in DIRECTIONS:
         raise HTTPException(400, f"Неизвестное направление: {req.direction}")
+    if not (1.0 <= req.rate_markup <= 1.2):
+        raise HTTPException(400, "Наценка к курсу должна быть от 0% до 20%")
     if req.direction == "bishkek_rf":
         try:
-            fields = parse_bishkek_rf(req.bishkek_rf_text)
+            rate = round(get_rates()["rate_usdt_rub"] * req.rate_markup, 4)
+            fields = calculate_bishkek_rf(req.bishkek_rf, rate)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {**base, "direction": req.direction, "bishkek_rf": fields}
     # 1.0 — без НДС, 2.0 — заведомо больше любой реальной ставки
     if not (1.0 <= req.vat <= 2.0):
         raise HTTPException(400, "НДС должен быть от 0% до 100%")
-
-    if not (1.0 <= req.rate_markup <= 1.2):
-        raise HTTPException(400, "Наценка к курсу должна быть от 0% до 20%")
 
     tf = get_tariffs()
     r  = get_rates()

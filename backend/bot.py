@@ -46,8 +46,9 @@ from telegram.ext import (
 
 from calc import (
     CITY_DESTINATIONS,
-    RF_COLUMNS,
-    parse_bishkek_rf,
+    RF_INPUTS,
+    calculate_bishkek_rf,
+    parse_bishkek_field,
     DIRECTION_LABELS,
     vat_from_percent,
     vat_percent,
@@ -168,7 +169,7 @@ STEP_CHAIN = {
                ASK_CUSTOMS_TKS, ASK_UTIL_CHOICE, CONFIRM],
 }
 STEP_CHAIN["bishkek"] = STEP_CHAIN["minsk"]
-STEP_CHAIN["bishkek_rf"] = [ASK_DIRECTION, ASK_COUNTERPARTY, BISHKEK_RF_FORM, CONFIRM]
+STEP_CHAIN["bishkek_rf"] = [ASK_DIRECTION, ASK_RATE, ASK_COUNTERPARTY, BISHKEK_RF_FORM, CONFIRM]
 for _direction in CITY_DESTINATIONS:
     STEP_CHAIN[_direction] = [ASK_DIRECTION, ASK_RATE, ASK_COUNTERPARTY, ASK_VAT, ASK_BUYBACK, CONFIRM]
 # Ручной ввод — ответвление от экрана с кнопками: назад ведёт к нему
@@ -987,15 +988,13 @@ async def receive_direction(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> i
     # Курс дня один на все направления, логистика — своя для каждого листа
     tf = get_tariffs()
     ctx.user_data.update(_rates_for_calc())
+    ctx.user_data.pop("rate_usdt_base", None)
     ctx.user_data["logistics"] = default_logistics(direction, tf)
     ctx.user_data["epts_rub"]  = tf["epts_rub"]
     # Снимок тарифов: чтобы запись в истории не пересчиталась после их правки
     ctx.user_data["tariffs"]   = tf
 
     if ctx.user_data.get("source") in _LOCAL_QUOTE_SOURCES:
-        if direction == "bishkek_rf":
-            await _show_step(ASK_COUNTERPARTY, query.edit_message_text, ctx)
-            return ASK_COUNTERPARTY
         await _show_rate_step(query.edit_message_text, ctx)
         return ASK_RATE
 
@@ -1029,8 +1028,6 @@ async def receive_direction(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> i
         "price_eur": price,
     })
 
-    if direction == "bishkek_rf":
-        return await _show_step(ASK_COUNTERPARTY, query.edit_message_text, ctx)
     await _show_rate_step(query.edit_message_text, ctx)
     return ASK_RATE
 
@@ -1060,10 +1057,11 @@ async def _show_rate_step(reply, ctx: ContextTypes.DEFAULT_TYPE):
                                   callback_data=f"rate:{mk}")]
             for label, mk in RATE_MARKUPS]
     rows.append(_back_row(ASK_RATE))
+    price_line = "" if d.get("direction") == "bishkek_rf" else f"💶 Цена: <b>{fmt_eur(d.get('price_eur', 0))}</b>\n"
     return await reply(
         f"✅ Нашёл: <b>{escape(d.get('car_name', ''))}</b>  ·  "
         f"{DIR_LABELS.get(d.get('direction', ''), '')}\n"
-        f"💶 Цена: <b>{fmt_eur(d.get('price_eur', 0))}</b>\n\n"
+        f"{price_line}\n"
         f"📈 Курс с утра: <b>{base:g} ₽</b> за USDT\n"
         f"Выберите <b>наценку</b>:",
         reply_markup=InlineKeyboardMarkup(rows),
@@ -1130,6 +1128,7 @@ async def receive_counterparty(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -
     ctx.user_data["counterparty"] = f"{counterparty}({manager})"
 
     if ctx.user_data.get("direction") == "bishkek_rf":
+        ctx.user_data["_rf_index"] = 0
         return await _show_step(BISHKEK_RF_FORM, update.message.reply_text, ctx)
 
     kb = _vat_kb()
@@ -1143,12 +1142,35 @@ async def receive_counterparty(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -
 
 
 async def receive_bishkek_rf(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    d = ctx.user_data
+    index = d.get("_rf_index", 0)
+    key, label = RF_INPUTS[index]
+    query = update.callback_query
+    if query:
+        action, step = query.data.split(":")[1:]
+        await query.answer()
+        if int(step) != index:
+            return BISHKEK_RF_FORM
+        reply = query.edit_message_text
+        if action == "back":
+            d["_rf_index"] = max(0, index - 1)
+            return await _show_step(BISHKEK_RF_FORM, reply, ctx)
+        raw = "0"
+    else:
+        reply = update.message.reply_text
+        raw = update.message.text or ""
     try:
-        ctx.user_data["bishkek_rf"] = parse_bishkek_rf(update.message.text or "")
+        inputs = d.setdefault("_rf_inputs", {})
+        inputs[key] = parse_bishkek_field(key, label, raw)
+        if index == len(RF_INPUTS) - 1:
+            d["bishkek_rf"] = calculate_bishkek_rf(inputs, d["rate_usdt_rub"])
+        else:
+            d["_rf_index"] = index + 1
+            return await _show_step(BISHKEK_RF_FORM, reply, ctx)
     except ValueError as exc:
-        await update.message.reply_text(str(exc))
+        await update.effective_message.reply_text(str(exc))
         return BISHKEK_RF_FORM
-    return await _show_step(CONFIRM, update.message.reply_text, ctx)
+    return await _show_step(CONFIRM, reply, ctx)
 
 
 # ── Step 3: VAT ───────────────────────────────────────────────────────────────
@@ -1387,10 +1409,18 @@ async def _show_step(state: int, reply, ctx: ContextTypes.DEFAULT_TYPE) -> int:
     """Рисует экран нужного шага заново — по нему и работает «Назад»."""
     d = ctx.user_data
     if state == BISHKEK_RF_FORM:
-        labels = "\n".join(f"{i}. {label}" for i, (_, label) in enumerate(RF_COLUMNS, 1))
-        await reply("Введите данные одним сообщением, по одному значению в строке. "
-                    "Для отсутствующих расходов укажите 0.\n\n" + labels,
-                    reply_markup=_back_kb(BISHKEK_RF_FORM))
+        index = d.get("_rf_index", 0)
+        key, label = RF_INPUTS[index]
+        unit = ", ₽" if key in ("broker", "util") else ", $" if key not in ("seller", "price_usd") else ""
+        rows = []
+        if index > 1:
+            rows.append([InlineKeyboardButton("Без этого расхода", callback_data=f"rf:zero:{index}")])
+        rows.append([InlineKeyboardButton("⬅️ Назад", callback_data=f"rf:back:{index}")]
+                    if index else _back_row(BISHKEK_RF_FORM))
+        previous = d.get("_rf_inputs", {}).get(key)
+        current = f"\nТекущее значение: {previous}" if previous is not None else ""
+        await reply(f"{index + 1}/{len(RF_INPUTS)} · {label}{unit}{current}",
+                    reply_markup=InlineKeyboardMarkup(rows))
         return BISHKEK_RF_FORM
 
     if state == ASK_DIRECTION:
@@ -2592,6 +2622,7 @@ def build_application(token: str):
         ],
         states={
             BISHKEK_RF_FORM: [
+                CallbackQueryHandler(receive_bishkek_rf, pattern=r"^rf:(?:back|zero):\d+$"),
                 CallbackQueryHandler(go_back, pattern=r"^back:"),
                 MessageHandler(_text, receive_bishkek_rf),
             ],
