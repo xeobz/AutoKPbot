@@ -443,17 +443,15 @@ async def pdf_price(
 ):
     rec = _load_draft(draft_id, user)
     data = rec["data"]
-    if data.get("source") != "pdf" or rec["status"] != "open":
+    if data.get("source") != "pdf" or rec["status"] != "open" or data.get("car_num") is not None:
         raise HTTPException(400, "Открытый черновик PDF не найден")
     try:
         amount = manual_price(price)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    if data.get("price_eur") not in (None, amount):
-        raise HTTPException(409, "В черновике уже указана цена")
     data["price_eur"] = amount
-    save_draft(draft_id, rec["user_id"], rec["chat_id"], data)
-    return {"draft_id": draft_id, "car": _car_payload(data)}
+    # Новый черновик изолирует правку от расчёта или предпросмотра по старой цене.
+    return _new_draft(data, {"id": rec["user_id"]})
 
 
 @api.get("/me")

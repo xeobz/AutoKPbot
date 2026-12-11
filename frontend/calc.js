@@ -7,7 +7,7 @@ import {
 } from './ui.js?v=8';
 import { mainButton, haptic } from './tg.js?v=8';
 import { photoGrid, galleryBar } from './gallery.js?v=8';
-import { getMe } from './app.js?v=14';
+import { getMe } from './app.js?v=15';
 
 // Подпись у направления вместо декоративной картинки — она несёт смысл
 export const DIRECTIONS = [
@@ -72,6 +72,7 @@ function freshState() {
   return {
     sourceMode: 'link', url: '', manualNotes: '', manualPrice: '', manualVin: '', files: [],
     pendingPdf: null, pdfPrice: '',
+    editingPdfPrice: false, savingPdfPrice: false, pdfPriceError: '',
     uploadingPhotos: false, photoUploadError: '', textOnly: false,
     parsing: false, parseError: '', progressIdx: 0,
     draftId: null, car: null,
@@ -283,7 +284,7 @@ function stepLink() {
 }
 
 async function doParse() {
-  if (st.parsing) return;
+  if (st.parsing || st.savingPdfPrice) return;
   const mode = st.sourceMode;
   const pendingPdf = st.pendingPdf;
   const url = (st.url || '').trim();
@@ -366,8 +367,68 @@ function carCard() {
       h('h2', { class: 'car-title', text: c.title || 'Без названия' }),
       meta ? h('div', { class: 'car-meta', text: meta }) : null,
       h('div', { class: 'car-price', text: fmtEur(c.price_eur) }),
+      c.source === 'pdf' ? pdfPriceEditor() : null,
     ),
   );
+}
+
+function pdfPriceEditor() {
+  if (!st.editingPdfPrice) {
+    return h('button', {
+      class: 'btn btn-second btn-sm mt8', type: 'button', text: 'Изменить цену',
+      disabled: st.submitting || st.uploadingPhotos || st.parsing,
+      onclick: () => {
+        st.editingPdfPrice = true;
+        st.pdfPrice = String(st.car.price_eur);
+        render();
+      },
+    });
+  }
+  return h('form', { class: 'mt8', onsubmit: (e) => { e.preventDefault(); savePdfPrice(); } },
+    h('label', { class: 'field-label', for: 'pdf-edit-price', text: 'Полная цена автомобиля, €' }),
+    h('input', {
+      id: 'pdf-edit-price', class: 'input', inputmode: 'decimal', maxlength: 80,
+      value: st.pdfPrice, required: true, disabled: st.savingPdfPrice,
+      'data-focus-key': 'pdf-edit-price', oninput: (e) => { st.pdfPrice = e.target.value; },
+    }),
+    st.pdfPriceError ? errBox(st.pdfPriceError) : null,
+    h('div', { class: 'row mt8' },
+      h('button', { class: 'btn btn-sm', type: 'submit', disabled: st.savingPdfPrice,
+        text: st.savingPdfPrice ? 'Сохраняем…' : 'Сохранить' }),
+      h('button', { class: 'btn btn-second btn-sm', type: 'button', text: 'Отмена',
+        disabled: st.savingPdfPrice,
+        onclick: () => { st.editingPdfPrice = false; st.pdfPriceError = ''; render(); } }),
+    ),
+  );
+}
+
+async function savePdfPrice() {
+  if (st.savingPdfPrice || st.uploadingPhotos || st.submitting || !st.pdfPrice.trim()) return;
+  const state = st;
+  state.savingPdfPrice = true;
+  state.pdfPriceError = '';
+  render();
+  try {
+    const result = await api.pdfPrice(state.draftId, state.pdfPrice.trim());
+    if (st !== state) return;
+    st.draftId = result.draft_id;
+    st.car = result.car;
+    st.editingPdfPrice = false;
+    st.confirming = false;
+    st.calc = null;
+    st.calcLoading = false;
+    st.preview = null;
+    st.previewLoading = false;
+    st.previewError = '';
+    ++calcSeq;
+    ++previewSeq;
+    void recalcNow();
+  } catch (e) {
+    state.pdfPriceError = e.message;
+  } finally {
+    state.savingPdfPrice = false;
+    render();
+  }
 }
 
 /* --- 3. Направление --- */
@@ -930,7 +991,7 @@ function photosBlock() {
 }
 
 async function replacePdfPhotos(files) {
-  if (!files.length || st.uploadingPhotos || st.submitting || !validPhotoFiles(files)) return;
+  if (!files.length || st.uploadingPhotos || st.savingPdfPrice || st.submitting || !validPhotoFiles(files)) return;
   const state = st;
   const draftId = st.draftId;
   st.uploadingPhotos = true;
@@ -1067,7 +1128,8 @@ async function loadPreview() {
 function isReady() {
   // Фото нужны только когда готовим КП
   const photosOk = !st.withKp || st.textOnly || st.photos.length > 0;
-  if (st.parsing || st.uploadingPhotos) return false;
+  if (st.parsing || st.uploadingPhotos || st.editingPdfPrice || st.savingPdfPrice) return false;
+  if (st.car?.source === 'pdf' && (!st.calc || st.calcLoading)) return false;
   if (st.direction === 'bishkek_rf') return !!(st.draftId && st.rateMarkup && st.counterparty.trim() && st.calc && !st.calcLoading && photosOk);
   // Утиль не подставляем молча: льготный положен не всякой машине
   const utilOk = !asksUtil() || st.utilChosen;

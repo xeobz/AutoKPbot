@@ -846,12 +846,7 @@ async def receive_pdf(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
             parse_mode="HTML",
         )
         return PDF_PRICE
-    await wait.edit_text(
-        f"<b>{escape(data['title'])}</b> · {fmt_eur(data['price_eur'])}\n"
-        f"{_quote_images_summary(data)}\n\nВыберите направление:",
-        parse_mode="HTML", reply_markup=_direction_kb(),
-    )
-    return ASK_DIRECTION
+    return await _show_step(ASK_DIRECTION, wait.edit_text, ctx)
 
 
 def _quote_images_summary(data: dict) -> str:
@@ -871,14 +866,25 @@ async def receive_pdf_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> i
     except ValueError as exc:
         await update.message.reply_text(str(exc))
         return PDF_PRICE
-    data = ctx.user_data
-    data["price_eur"] = price
-    await update.message.reply_text(
-        f"<b>{escape(data['title'])}</b> · {fmt_eur(price)}\n"
-        f"{_quote_images_summary(data)}\n\nВыберите направление:",
-        parse_mode="HTML", reply_markup=_direction_kb(),
+    ctx.user_data["price_eur"] = price
+    return await _show_step(ASK_DIRECTION, update.message.reply_text, ctx)
+
+
+async def edit_pdf_price(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    d = ctx.user_data
+    if d.get("source") != "pdf" or d.get("price_eur") is None:
+        await query.answer("Откройте расчёт из PDF.")
+        return ASK_DIRECTION
+    await query.answer()
+    if query.data == "pdfprice:cancel":
+        return await _show_step(ASK_DIRECTION, query.edit_message_text, ctx)
+    await query.edit_message_text(
+        f"Текущая цена: <b>{fmt_eur(d['price_eur'])}</b>. Введите новую полную цену автомобиля в евро.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Оставить цену", callback_data="pdfprice:cancel")]]),
     )
-    return ASK_DIRECTION
+    return PDF_PRICE
 
 
 async def receive_url(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1030,9 +1036,12 @@ async def _job_akcenta_rates(ctx: ContextTypes.DEFAULT_TYPE) -> None:
         logging.getLogger(__name__).warning("Обновление Akcenta: %s", exc)
 
 
-def _direction_kb() -> InlineKeyboardMarkup:
+def _direction_kb(*, edit_price: bool = False) -> InlineKeyboardMarkup:
     buttons = [InlineKeyboardButton(label, callback_data=f"dir:{key}") for key, label in DIR_LABELS.items()]
-    return InlineKeyboardMarkup([buttons[i:i + 2] for i in range(0, len(buttons), 2)])
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    if edit_price:
+        rows.append([InlineKeyboardButton("✏️ Изменить цену", callback_data="pdfprice:edit")])
+    return InlineKeyboardMarkup(rows)
 
 
 async def _show_rate_step(reply, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1410,8 +1419,11 @@ async def _show_step(state: int, reply, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         return BISHKEK_RF_FORM
 
     if state == ASK_DIRECTION:
-        await reply("Выберите <b>направление</b>:",
-                    reply_markup=_direction_kb(), parse_mode="HTML")
+        is_pdf = d.get("source") == "pdf" and d.get("price_eur") is not None
+        summary = (f"<b>{escape(d['title'])}</b> · {fmt_eur(d['price_eur'])}\n"
+                   f"{_quote_images_summary(d)}\n\n" if is_pdf else "")
+        await reply(summary + "Выберите <b>направление</b>:",
+                    reply_markup=_direction_kb(edit_price=is_pdf), parse_mode="HTML")
         return ASK_DIRECTION
 
     if state == ASK_RATE:
@@ -2625,7 +2637,10 @@ def build_application(token: str):
                 MessageHandler(filters.PHOTO | filters.Document.IMAGE, receive_manual_photo),
                 MessageHandler(_text, receive_manual_vin),
             ],
-            PDF_PRICE: [MessageHandler(_text, receive_pdf_price)],
+            PDF_PRICE: [
+                CallbackQueryHandler(edit_pdf_price, pattern=r"^pdfprice:cancel$"),
+                MessageHandler(_text, receive_pdf_price),
+            ],
             WAIT_URL: [
                 MessageHandler(filters.PHOTO | filters.Document.IMAGE, start_manual_photo),
                 MessageHandler(_text, receive_url),
@@ -2637,6 +2652,7 @@ def build_application(token: str):
                 MessageHandler(_text, rates_receive_rub),
             ],
             ASK_DIRECTION: [
+                CallbackQueryHandler(edit_pdf_price, pattern=r"^pdfprice:edit$"),
                 CallbackQueryHandler(receive_direction, pattern=r"^dir:"),
             ],
             ASK_RATE: [
