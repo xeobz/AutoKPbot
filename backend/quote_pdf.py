@@ -31,7 +31,7 @@ def _price(pages: list[str]) -> float | None:
     for page in pages:
         for label in re.finditer(_PRICE_LABEL, page, flags=re.I):
             tail = page[label.end():]
-            immediate = re.match(r"\s*:?\s*" + _EURO_AMOUNT, tail, flags=re.I)
+            immediate = re.match(r"\s*(?:\[\d+\])?\s*:?\s*" + _EURO_AMOUNT, tail, flags=re.I)
             if immediate and _amount(immediate) > 0:
                 return float(_amount(immediate))
             # Mercedes places the cover price after the online-code instructions.
@@ -67,6 +67,19 @@ def _equipment(text: str) -> tuple[list[str], str, str]:
         if code in ("LU", "AU"):
             colors[code] = name
     return list(dict.fromkeys(selected + features)), colors.get("LU", ""), colors.get("AU", "")
+
+
+def _bmw_equipment(text: str) -> tuple[list[str], str, str]:
+    options = {}
+    section = re.split(r"(?mi)^Technische Daten[ \t]*$", text, maxsplit=1)[0]
+    for match in re.finditer(r"(?m)^([^\n]+?)[ \t]*(?:\n[ \t]*)?\(((?:S|P|F)[A-Z0-9]{4})\)[ \t]*$", section):
+        name, code = match.groups()
+        name = name.strip()
+        if name and not name.startswith("BMW Service Inclusive"):
+            options.setdefault(code, name)
+    color = next((name for code, name in options.items() if code.startswith("P")), "")
+    interior = next((name for code, name in options.items() if code.startswith("F")), "")
+    return list(options.values()), color, interior
 
 
 def _photos(document: fitz.Document) -> list[str]:
@@ -111,7 +124,12 @@ def parse_quote_pdf(data: bytes) -> dict:
         text = "\n".join(pages)
         if not text.strip():
             raise ValueError("В PDF нет текстового слоя. Пришлите экспорт конфигурации автомобиля.")
-        price = _price(pages)
+        bmw_configuration = bool(re.search(r"https://configure\.bmw\.de/[^\s]+", text))
+        if bmw_configuration:
+            price_summary = text.partition("Preisübersicht")[2].partition("BMW FINANCIAL SERVICES")[0]
+            price = _price([price_summary])
+        else:
+            price = _price(pages)
         datacard_model = re.search(r"(?mi)^Торговое наименование[ \t]*:?\s*([^\n]+)", text)
         model_match = re.search(r"(?mi)^Handelsbezeichnung:\s*([^\n]+)", text) or datacard_model
         model = model_match[1].strip() if model_match else next(
@@ -123,6 +141,10 @@ def parse_quote_pdf(data: bytes) -> dict:
         if not model or not title[0].isalnum() or len(title) > 100:
             raise ValueError("Не нашёл название автомобиля в PDF")
         options, color, interior = _equipment(text)
+        if bmw_configuration:
+            make = "BMW"
+            model = re.sub(r"^BMW\s+", "", title, flags=re.I)
+            options, color, interior = _bmw_equipment(text)
         if datacard_model and re.search(r"(?mi)^Код типа\s*$", text):
             make, title = "Mercedes-Benz", f"Mercedes-Benz {model}"
             equipment = re.findall(
@@ -132,8 +154,8 @@ def parse_quote_pdf(data: bytes) -> dict:
             options = list(dict.fromkeys(" ".join(item.split()) for item in equipment))
             color_match = re.search(r"(?mi)^Номер краски[ \t]*\n\d+ \(([^\n]+)\)", text)
             color = color_match[1] if color_match else color
-        fuel_match = re.search(r"(?mi)^(?:Kraftstoffart|Kraftstoff:)\s*(Diesel|Benzin|Elektro)", text)
-        power = re.search(r"(?mi)^Leistung[ \t]*\n(?:\[\d+\]\s*)?\d[^\n]*?\((\d+)\s*PS", text)
+        fuel_match = re.search(r"(?mi)^(?:Kraftstoffart|Kraftstoff:|Antriebstyp)\s*(Diesel|Benzin|Elektro)", text)
+        power = re.search(r"(?mi)^(?:Max\.[ \t]+)?Leistung[^\S\n]*\n(?:\[\d+\]\s*)?\d[^\n]*?\((\d+)\s*PS", text)
         engine = re.search(r"(?mi)^Hubraum\s*([\d. \u00a0]+)\s*(?:ccm|cm³)", text)
         year = re.search(r"(?mi)^(?:Baujahr|Modelljahr)\s*:?\s*((?:19|20)\d{2})", text)
         photos = _photos(document)
@@ -145,7 +167,7 @@ def parse_quote_pdf(data: bytes) -> dict:
             fuel=fuel.get(fuel_match[1].lower(), "") if fuel_match else "",
             engine_l=round(int(re.sub(r"\D", "", engine[1])) / 1000, 1) if engine else None,
             power_hp=int(power[1]) if power else None,
-            gearbox="Автомат" if re.search(r"(?mi)^Automatik\s*$", text) else "",
+            gearbox="Автомат" if re.search(r"(?mi)^(?:Automatik\s*$|Automatic Getriebe\b)", text) else "",
             color=color, interior_color=interior, features=options, description="\n".join(options),
             photos=photos, all_photos=photos,
         )

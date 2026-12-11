@@ -526,7 +526,7 @@ _FEATURES_DROP = {
 }
 
 
-def _features_ru(features: list) -> list[str]:
+def _features_ru(features: list, *, keep_original: bool = False) -> list[str]:
     out = []
     for f in features:
         f = str(f).strip()
@@ -535,7 +535,7 @@ def _features_ru(features: list) -> list[str]:
         ru = _FEATURES_RU.get(f)
         if ru:
             out.append(ru)
-        elif re.search(r"[А-Яа-яЁё]", f):
+        elif keep_original or re.search(r"[А-Яа-яЁё]", f):
             out.append(f)        # уже по-русски — старый разбор русской версии сайта
         # незнакомый английский пункт не выводим: лучше без него, чем по-английски
     return out
@@ -742,6 +742,8 @@ async def build_options(d: dict, model: str | None = None) -> list[str]:
     if not features and not description:
         return []
     fallback = features or _description_options(description)
+    if d.get("source") == "pdf" and d.get("features"):
+        fallback = _prepare(_features_ru(d["features"], keep_original=True)) or fallback
     d["kp_options_source"] = "checklist" if features else "description"
     # Ключ читаем на каждый расчёт: админ может сменить его в мини-аппе
     api_key = get_openrouter_key()
