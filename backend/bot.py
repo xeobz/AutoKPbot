@@ -29,7 +29,6 @@ from telegram import (
     InputMediaPhoto,
     InputFile,
     MenuButtonWebApp,
-    ReplyKeyboardMarkup,
     Update,
     WebAppInfo,
 )
@@ -63,6 +62,8 @@ from calc import (
     total_rub,
 )
 from kpsend import CONTACT, send_kp
+from telegram_menu import HISTORY as _BTN_HISTORY, MANUAL as _BTN_MANUAL
+from telegram_menu import PENDING as _BTN_PENDING, SETTINGS as _BTN_SETTINGS, main_keyboard as _main_kb
 from kp import build_spec_lines
 from manual_quote import manual_price, normalise_manual_quote, split_manual_input
 from scraper import find_listing_url, scrape
@@ -222,10 +223,6 @@ MSK = timezone(timedelta(hours=3))
 RATES_ASK_TIME = time(hour=8, minute=0, tzinfo=MSK)
 
 # Keyboard button labels (used for routing)
-_BTN_HISTORY  = "📋 История"
-_BTN_PENDING  = "⏸ Незавершённые"
-_BTN_SETTINGS = "⚙️ Настройки"
-_BTN_MANUAL = "✍️ КП вручную"
 
 # Filter: all keyboard button texts (to exclude from text input handlers)
 _KB_FILTER = filters.Regex(
@@ -240,17 +237,6 @@ _LOCAL_QUOTE_SOURCES = {"pdf", "manual"}
 
 
 # ── Keyboard helpers ──────────────────────────────────────────────────────────
-
-def _main_kb(is_admin: bool = False) -> ReplyKeyboardMarkup:
-    row = [_BTN_HISTORY, _BTN_PENDING]
-    if is_admin:
-        row.append(_BTN_SETTINGS)
-    return ReplyKeyboardMarkup(
-        [row, [_BTN_MANUAL]],
-        resize_keyboard=True,
-        input_field_placeholder="Ссылка, PDF или КП вручную",
-    )
-
 
 def _today() -> str:
     """Сегодняшняя дата по Москве — сервер живёт в UTC."""
@@ -385,13 +371,13 @@ def _history_edit_kb(direction: str = "minsk") -> InlineKeyboardMarkup:
 
 async def _send_kp(chat_id: int, car_num: int, d: dict, bot) -> dict | None:
     """Отправка КП. Логика общая с веб-API — лежит в kpsend.py."""
-    return await send_kp(bot, chat_id, car_num, d)
+    return await send_kp(bot, chat_id, car_num, d, menu_admin=chat_id in ADMIN_IDS)
 
 
 async def _send_kp_with_status(query, chat_id: int, car_num, data: dict, bot, *, photos=None):
     await query.edit_message_text("⏳ Генерирую КП…")
     try:
-        result = await send_kp(bot, chat_id, car_num, data, photos=photos)
+        result = await send_kp(bot, chat_id, car_num, data, photos=photos, menu_admin=chat_id in ADMIN_IDS)
     except Exception:
         logging.getLogger(__name__).exception("Ошибка отправки КП #%s", car_num)
         await query.edit_message_text("❌ Не удалось отправить КП. Повторите отправку из истории.")

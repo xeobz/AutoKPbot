@@ -582,7 +582,7 @@ async def _send(chat_id: int, car_num, d: dict, photos: list[str] | None) -> boo
     try:
         aliases = {_web_photo(ref): ref for ref in d.get("photos", [])}
         chosen = [aliases.get(ref, ref) for ref in photos] if photos is not None else None
-        await send_kp(bot, chat_id, car_num, d, photos=chosen)
+        await send_kp(bot, chat_id, car_num, d, photos=chosen, menu_admin=_is_admin(chat_id))
         return True
     except Exception:
         log.exception("КП #%s не отправлено в чат %s", car_num, chat_id)

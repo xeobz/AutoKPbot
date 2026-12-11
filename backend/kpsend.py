@@ -9,6 +9,8 @@ import re
 
 import httpx
 from telegram import InputFile, InputMediaPhoto
+from telegram.error import TelegramError
+from telegram_menu import main_keyboard
 from quote_media import PREFIX as LOCAL_PHOTO_PREFIX, photo_path
 
 from ai import build_options, build_title, selected_model
@@ -159,6 +161,8 @@ async def send_kp(
     d: dict,
     photos: list[str] | None = None,
     contact: str = CONTACT,
+    *,
+    menu_admin: bool | None = None,
 ) -> dict | None:
     """
     Отправляет КП: текст подписью к первому фото + альбом.
@@ -204,6 +208,15 @@ async def send_kp(
                 await bot.send_message(
                     chat_id=chat_id, text=rest_plain[i], parse_mode="HTML"
                 )
+
+    async def _restore_menu() -> None:
+        if menu_admin is None or chat_id <= 0:
+            return
+        try:
+            await bot.send_message(chat_id=chat_id, text="Можно начать новый расчёт.",
+                                   reply_markup=main_keyboard(menu_admin))
+        except TelegramError:
+            log.warning("Не удалось вернуть клавиатуру после КП #%s", car_num, exc_info=True)
 
     async def _download_photos(urls: list[str]) -> list[bytes]:
         """Скачивает фотографии локально на сервер, если Telegram не может их забрать сам."""
@@ -265,6 +278,7 @@ async def send_kp(
         except Exception:
             await bot.send_message(chat_id=chat_id, text=caption_plain, parse_mode="HTML")
         await _send_rest(rest)
+        await _restore_menu()
         return None
 
     try:
@@ -310,6 +324,7 @@ async def send_kp(
                         photo_msg_ids = []
 
     await _send_rest(rest)
+    await _restore_menu()
 
     return {
         "chat_id":       chat_id,
